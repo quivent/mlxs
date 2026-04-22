@@ -117,6 +117,45 @@ def _print_serve_help() -> None:
         print(f"  {_green(cmd.ljust(w))}  {_dim(desc)}")
     print()
     print(_dim("For the full mlx-lm flag list, run: mlx serve --help-full"))
+    print()
+    print(_bold(_yellow("Backend")) + _dim(" (inference engine selection)"))
+    print(f"  {_green('--backend mlx')}       MLX inference (default)")
+    print(f"  {_green('--backend llamacpp')}  llama-server inference (requires llama-server in PATH)")
+
+
+def _build_serve_cmd(
+    backend: str,
+    model: str,
+    port: int,
+    host: str,
+    fg: bool,
+    log_level: str,
+    extra_argv: list[str],
+) -> list[str]:
+    """Build the subprocess argv for launching a serve backend."""
+    if backend == "llamacpp":
+        cmd = [
+            "llama-server",
+            "-m", model,
+            "--port", str(port),
+            "--host", host,
+            "-c", "131072",   # context window
+        ]
+        if log_level == "WARNING":
+            cmd += ["--log-disable"]
+        cmd += extra_argv
+        return cmd
+    # default: mlx
+    mode_flag = "--fg" if fg else "--bg"
+    cmd = [
+        sys.executable, "-m", "mlx_mtp", "serve", mode_flag,
+        "--model", model,
+        "--port", str(port),
+        "--host", host,
+        "--log-level", log_level,
+    ]
+    cmd += extra_argv
+    return cmd
 
 
 def _cmd_serve(argv: list[str]) -> int:
@@ -132,7 +171,14 @@ def _cmd_serve(argv: list[str]) -> int:
     # Local flags — extract before any other processing so they don't reach mlx_lm argparse.
     dry_run = "--dry" in argv or "--dry-run" in argv
     force = "--force" in argv or bool(os.environ.get("MLX_FORCE"))
-    argv = [a for a in argv if a not in ("--dry", "--dry-run", "--force")]
+    expose = "--expose" in argv
+    expose_via: str | None = None
+    if "--via" in argv:
+        _vi = argv.index("--via")
+        if _vi + 1 < len(argv):
+            expose_via = argv[_vi + 1]
+            argv = argv[:_vi] + argv[_vi + 2:]
+    argv = [a for a in argv if a not in ("--dry", "--dry-run", "--force", "--expose")]
 
     # Default: background. Pass --fg / --foreground to run inline.
     foreground = bool(os.environ.get("_MLX_SERVE_FG"))
@@ -140,13 +186,34 @@ def _cmd_serve(argv: list[str]) -> int:
         foreground = True
         argv = [a for a in argv if a not in ("--foreground", "--fg")]
 
+    # Extract --backend <mlx|llamacpp> before forwarding argv to mlx-lm argparse.
+    explicit_backend: str | None = None
+    if "--backend" in argv:
+        i = argv.index("--backend")
+        if i + 1 < len(argv):
+            explicit_backend = argv[i + 1]
+            argv = argv[:i] + argv[i + 2:]
+        else:
+            print(_red("--backend requires a value (mlx or llamacpp)"), file=sys.stderr)
+            return 1
+        if explicit_backend not in ("mlx", "llamacpp"):
+            print(_red(f"--backend must be 'mlx' or 'llamacpp', got {explicit_backend!r}"),
+                  file=sys.stderr)
+            return 1
+
     from mlx_mtp.models_registry import by_alias, resolve
 
-    # Alias as first positional: `mlx serve qwen ...` → `--model <repo> ...`
+    # Alias as first positional: `mlx serve qwen ...` → `--model <repo/path> ...`
     if argv and not argv[0].startswith("-"):
         preset = by_alias(argv[0])
         if preset is not None:
-            argv = ["--model", preset.repo] + argv[1:]
+            if preset.backend == "llamacpp":
+                model_val = os.path.expanduser(preset.path) if preset.path else ""
+                if explicit_backend is None:
+                    explicit_backend = "llamacpp"
+            else:
+                model_val = preset.repo
+            argv = ["--model", model_val] + argv[1:]
 
     # If no model specified (no alias, no --model), use the persistent default
     if "--model" not in argv:
@@ -246,17 +313,41 @@ def _cmd_serve(argv: list[str]) -> int:
     alias = alias or "server"
     log_path = Path(os.path.expanduser(f"~/.mlx/logs/serve-{alias}.log"))
 
+    # Resolve effective backend: explicit --backend flag > preset default > file heuristic > "mlx"
+    _preset_backend: str | None = None
+    if model_repo:
+        _pb = by_repo(model_repo)
+        if _pb is not None:
+            _preset_backend = getattr(_pb, "backend", None)
+        elif model_repo.endswith(".gguf") or (os.path.isfile(model_repo) and "gguf" in model_repo.lower()):
+            _preset_backend = "llamacpp"
+    effective_backend: str = explicit_backend or _preset_backend or "mlx"
+
     # --dry: show the plan and exit before spawning or entering foreground serve.
     if dry_run:
-        child_cmd = [sys.executable, "-m", "mlx_mtp", "serve", "--fg"] + argv
+        import shlex as _shlex
+        if effective_backend == "llamacpp":
+            _MTP_FLAGS_DRY = {"--mtp-heads", "--mtp-chain", "--mtp-conf-threshold",
+                              "--mtp-sigma-step", "--mtp-per-pos-bank",
+                              "--no-mtp-per-pos-bank", "--no-mtp"}
+            _dry_mtp = [a for a in argv if a in _MTP_FLAGS_DRY]
+            if _dry_mtp:
+                print(_dim(f"[mtp flags ignored for llamacpp backend: {' '.join(_dry_mtp)}]"))
+            child_cmd = _build_serve_cmd(
+                backend="llamacpp", model=model_repo or "",
+                port=chosen_port, host="127.0.0.1", fg=True,
+                log_level="WARNING", extra_argv=[],
+            )
+        else:
+            child_cmd = [sys.executable, "-m", "mlx_mtp", "serve", "--fg"] + argv
         snap = _memory_snapshot(model_repo)
         print(_bold(_yellow("[mlx] dry run — would launch:")))
         print(f"  {_cyan('alias')}     {alias}")
+        print(f"  {_cyan('backend')}   {effective_backend}")
         print(f"  {_cyan('model')}     {model_repo or _dim('(none)')}")
         print(f"  {_cyan('port')}      {chosen_port}")
         print(f"  {_cyan('log')}       {log_path}")
         print(f"  {_cyan('mode')}      {'foreground' if foreground else 'background'}")
-        import shlex as _shlex
         print(f"  {_cyan('cmd')}       {_shlex.join(child_cmd)}")
         est = snap["est_gb"]
         free, total, existing = snap["free_gb"], snap["total_gb"], snap["existing_gb"]
@@ -283,27 +374,111 @@ def _cmd_serve(argv: list[str]) -> int:
             print(_dim("  override with --force or MLX_FORCE=1"), file=sys.stderr)
             return 1
 
+    # Extract host and log-level from argv for _build_serve_cmd.
+    _host = "127.0.0.1"
+    if "--host" in argv:
+        _hi = argv.index("--host")
+        if _hi + 1 < len(argv):
+            _host = argv[_hi + 1]
+    _log_level = "WARNING"
+    if "--log-level" in argv:
+        _lli = argv.index("--log-level")
+        if _lli + 1 < len(argv):
+            _log_level = argv[_lli + 1]
+
+    # MTP and optimization flags — passed through for mlx, silently ignored for llamacpp.
+    _MTP_FLAGS = {
+        "--mtp-heads", "--mtp-chain", "--mtp-conf-threshold", "--mtp-sigma-step",
+        "--mtp-per-pos-bank", "--no-mtp-per-pos-bank", "--no-mtp",
+    }
+    _mtp_extra: list[str] = []
+    _clean_argv: list[str] = []
+    _i = 0
+    while _i < len(argv):
+        tok = argv[_i]
+        if tok in _MTP_FLAGS:
+            # Collect flag + optional value (flags that take a value argument)
+            _mtp_extra.append(tok)
+            if tok not in ("--mtp-per-pos-bank", "--no-mtp-per-pos-bank", "--no-mtp"):
+                if _i + 1 < len(argv) and not argv[_i + 1].startswith("-"):
+                    _i += 1
+                    _mtp_extra.append(argv[_i])
+        else:
+            _clean_argv.append(tok)
+        _i += 1
+
+    if effective_backend == "llamacpp":
+        if _mtp_extra:
+            print(_dim(f"[mtp flags ignored for llamacpp backend: {' '.join(_mtp_extra)}]"))
+        # For llamacpp, extra_argv only contains non-MTP flags that llama-server understands.
+        # Strip known mlx-lm-only flags from argv before passing as extra_argv.
+        _MLXLM_ONLY = {
+            "--log-level", "--host", "--port", "--model",
+            "--prompt-cache-limit", "--max-tokens", "--draft-model",
+            "--num-draft-tokens", "--chat-template-args", "--adapter-path",
+        }
+        _llama_extra: list[str] = []
+        _j = 0
+        while _j < len(_clean_argv):
+            tok = _clean_argv[_j]
+            if tok in _MLXLM_ONLY:
+                # skip flag + its value
+                _j += 2
+                continue
+            _llama_extra.append(tok)
+            _j += 1
+        _serve_cmd = _build_serve_cmd(
+            backend="llamacpp",
+            model=model_repo or "",
+            port=chosen_port,
+            host=_host,
+            fg=True,
+            log_level=_log_level,
+            extra_argv=_llama_extra,
+        )
+    else:
+        # MLX: pass all argv (including MTP flags) through as extra_argv is already in argv.
+        # The respawn command for bg mode uses argv directly; fg uses serve_main.
+        _serve_cmd = None  # unused for mlx bg mode (uses argv directly)
+
     # Background mode: respawn self with _MLX_SERVE_FG=1, detached, and stream phase transitions.
     if not foreground:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        env = {**os.environ, "_MLX_SERVE_FG": "1"}
-        with open(log_path, "w") as log:
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "mlx_mtp", "serve", "--fg"] + argv,
-                stdout=log, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True, env=env,
-            )
+        if effective_backend == "llamacpp":
+            # llamacpp: launch llama-server directly, writing output to same log_path.
+            with open(log_path, "w") as log:
+                proc = subprocess.Popen(
+                    _serve_cmd,
+                    stdout=log, stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+        else:
+            env = {**os.environ, "_MLX_SERVE_FG": "1"}
+            with open(log_path, "w") as log:
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "mlx_mtp", "serve", "--fg"] + argv,
+                    stdout=log, stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True, env=env,
+                )
         print(_yellow(f"[mlx] {alias} starting") + _dim(f"  (pid {proc.pid}, port {chosen_port})"))
 
         # Each phase prints its own line with color + elapsed time. Detection is
         # substring-based against the log tail.
-        _PHASES = [
-            ("loading ",            "loading weights"),
-            ("patch_model applied", "kernels compiled (V5 mx.compile)"),
-            ("MTP bank ready",      "MTP bank ready"),
-            ("MTP warmup done",     "warmup done — starting HTTP server"),
-        ]
+        _PHASES = (
+            [  # llamacpp phase markers (llama-server log strings)
+                ("llm_load_tensors",    "loading weights"),
+                ("llama_kv_cache",      "KV cache allocated"),
+                ("HTTP server listening", "HTTP server ready"),
+            ] if effective_backend == "llamacpp" else
+            [  # mlx phase markers
+                ("loading ",            "loading weights"),
+                ("patch_model applied", "kernels compiled (V5 mx.compile)"),
+                ("MTP bank ready",      "MTP bank ready"),
+                ("MTP warmup done",     "warmup done — starting HTTP server"),
+            ]
+        )
 
         import time as _time
         timeout_s = 180
@@ -340,6 +515,22 @@ def _cmd_serve(argv: list[str]) -> int:
                           + _dim(f"  (port {chosen_port}, pid {proc.pid}, {elapsed:.1f}s)"))
                     print(_dim(f"       log:  {log_path}"))
                     print(_dim(f"       stop: mlx stop {proc.pid}  |  chat: mlx chat {alias}"))
+                    if expose:
+                        via = expose_via or "ngrok"
+                        print(_dim(f"       starting {via} tunnel..."))
+                        try:
+                            if via == "ngrok":
+                                turl = _start_ngrok_tunnel(chosen_port, alias)
+                            else:
+                                turl = _start_cloudflare_tunnel(chosen_port, alias)
+                            if turl:
+                                print(_green(f"       ↗  {turl}"))
+                                _cmd_remote(["add", f"{alias}-public", turl, "--model", alias])
+                            else:
+                                print(_yellow(f"       could not get tunnel URL — check `mlx tunnel list`"),
+                                      file=sys.stderr)
+                        except Exception as _te:
+                            print(_yellow(f"       tunnel error: {_te}"), file=sys.stderr)
                     return 0
 
                 _time.sleep(0.3)
@@ -382,6 +573,15 @@ def _cmd_serve(argv: list[str]) -> int:
             pass
         print(_dim(f"       full log: {log_path}"), file=sys.stderr)
         return 130 if user_interrupted else 1
+
+    if effective_backend == "llamacpp":
+        # Foreground llamacpp: exec llama-server directly (replaces this process).
+        try:
+            os.execvp(_serve_cmd[0], _serve_cmd)
+        except FileNotFoundError:
+            print(_red("llama-server not found — install llama.cpp and ensure llama-server is in PATH"),
+                  file=sys.stderr)
+            return 1
 
     from mlx_mtp.server.serve import main as serve_main
     sys.argv = ["mlx-serve"] + argv
@@ -459,6 +659,289 @@ def _handle_serve_error(e: Exception) -> None:
 
 _PROXY_PID = Path.home() / ".mlx/proxy.pid"
 _PROXY_LOG = Path.home() / ".mlx/logs/proxy.log"
+_REMOTES_FILE = Path.home() / ".mlx/remotes.json"
+
+
+def _read_remotes() -> list[dict]:
+    """Load registered remote servers from ~/.mlx/remotes.json."""
+    import json as _j
+    if not _REMOTES_FILE.exists():
+        return []
+    try:
+        return _j.loads(_REMOTES_FILE.read_text()) or []
+    except Exception:
+        return []
+
+
+def _write_remotes(remotes: list[dict]) -> None:
+    import json as _j
+    _REMOTES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _REMOTES_FILE.write_text(_j.dumps(remotes, indent=2) + "\n")
+
+
+_TUNNELS_FILE = Path.home() / ".mlx/tunnels.json"
+
+
+def _read_tunnels() -> list[dict]:
+    import json as _j
+    if not _TUNNELS_FILE.exists():
+        return []
+    try:
+        return _j.loads(_TUNNELS_FILE.read_text()) or []
+    except Exception:
+        return []
+
+
+def _write_tunnels(tunnels: list[dict]) -> None:
+    import json as _j
+    _TUNNELS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _TUNNELS_FILE.write_text(_j.dumps(tunnels, indent=2) + "\n")
+
+
+def _start_cloudflare_tunnel(port: int, alias: str) -> str | None:
+    """Launch `cloudflared tunnel --url http://localhost:PORT`, return the public URL."""
+    import re as _re, time as _time, threading as _thr
+    try:
+        proc = subprocess.Popen(
+            ["cloudflared", "tunnel", "--url", f"http://localhost:{port}"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, start_new_session=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        raise RuntimeError(
+            "cloudflared not found — install with: brew install cloudflare/cloudflare/cloudflared"
+        )
+    url: list[str] = []
+    deadline = _time.time() + 30
+
+    def _scan():
+        assert proc.stdout
+        for line in proc.stdout:
+            m = _re.search(r"https://\S+\.trycloudflare\.com", line)
+            if m:
+                url.append(m.group())
+                return
+
+    t = _thr.Thread(target=_scan, daemon=True)
+    t.start()
+    t.join(timeout=30)
+    if not url:
+        proc.terminate()
+        return None
+    found = url[0]
+    tunnels = _read_tunnels()
+    tunnels = [e for e in tunnels if e.get("alias") != alias]
+    tunnels.append({"alias": alias, "port": port, "pid": proc.pid, "url": found, "via": "cloudflare"})
+    _write_tunnels(tunnels)
+    return found
+
+
+def _start_ngrok_tunnel(port: int, alias: str) -> str | None:
+    """Return a public ngrok URL for PORT, reusing a running agent if one exists."""
+    import time as _time
+    from urllib.request import urlopen as _urlopen
+    import json as _j
+
+    def _poll_api(target_port: int) -> str | None:
+        try:
+            resp = _urlopen("http://localhost:4040/api/tunnels", timeout=2)
+            data = _j.loads(resp.read())
+            for tun in data.get("tunnels", []):
+                pu = tun.get("public_url", "")
+                cfg = tun.get("config", {})
+                addr = cfg.get("addr", "")
+                if pu.startswith("https://") and str(target_port) in addr:
+                    return pu
+        except Exception:
+            pass
+        return None
+
+    # If ngrok agent is already running and already proxying this port, reuse it.
+    existing_url = _poll_api(port)
+    if existing_url:
+        tunnels = _read_tunnels()
+        tunnels = [e for e in tunnels if e.get("alias") != alias]
+        tunnels.append({"alias": alias, "port": port, "pid": None, "url": existing_url, "via": "ngrok"})
+        _write_tunnels(tunnels)
+        return existing_url
+
+    # Start a new ngrok tunnel via the API if agent is running but not on this port.
+    try:
+        from urllib.request import Request as _Req
+        req = _Req(
+            "http://localhost:4040/api/tunnels",
+            data=_j.dumps({"addr": str(port), "proto": "http"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        resp = _urlopen(req, timeout=5)
+        data = _j.loads(resp.read())
+        pu = data.get("public_url", "")
+        if pu.startswith("https://"):
+            tunnels = _read_tunnels()
+            tunnels = [e for e in tunnels if e.get("alias") != alias]
+            tunnels.append({"alias": alias, "port": port, "pid": None, "url": pu, "via": "ngrok"})
+            _write_tunnels(tunnels)
+            return pu
+    except Exception:
+        pass
+
+    # Agent not running — spawn ngrok as a background agent.
+    try:
+        proc = subprocess.Popen(
+            ["ngrok", "http", str(port)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+    except FileNotFoundError:
+        raise RuntimeError(
+            "ngrok not found — install with: brew install ngrok/ngrok/ngrok"
+        )
+    deadline = _time.time() + 20
+    while _time.time() < deadline:
+        _time.sleep(1)
+        pu = _poll_api(port)
+        if pu:
+            tunnels = _read_tunnels()
+            tunnels = [e for e in tunnels if e.get("alias") != alias]
+            tunnels.append({"alias": alias, "port": port, "pid": proc.pid, "url": pu, "via": "ngrok"})
+            _write_tunnels(tunnels)
+            return pu
+    proc.terminate()
+    return None
+
+
+def _cmd_tunnel(argv: list[str]) -> int:
+    """`mlx tunnel` — expose local servers via cloudflare or ngrok tunnels."""
+    sub = argv[0] if argv else ""
+
+    if not argv or sub in ("-h", "--help"):
+        print(_bold(_yellow("mlx tunnel")) + " — expose local servers publicly")
+        print()
+        print(_bold(_yellow("Subcommands")))
+        print(f"  {_cyan('start')}     <alias> [--via cloudflare|ngrok]   start a tunnel for a running server")
+        print(f"  {_cyan('stop')}      <alias>                             stop tunnel and deregister")
+        print(f"  {_cyan('list')}                                          show active tunnels")
+        print(f"  {_cyan('configure')} [cloudflare|ngrok]                  setup instructions + open links")
+        print()
+        print(_bold(_yellow("Expose on serve")))
+        print(f"  {_cyan('mlx serve qwen --expose')}                       start server + auto-tunnel (ngrok)")
+        print(f"  {_cyan('mlx serve qwen --expose --via cloudflare')}    start server + auto-tunnel (cloudflare)")
+        print()
+        print(_dim("  Tunnels register as remotes automatically (mlx status will show the public URL)."))
+        return 0
+
+    if sub == "list":
+        tunnels = _read_tunnels()
+        if not tunnels:
+            print(_dim("No active tunnels."))
+            return 0
+        for t in tunnels:
+            alias_t = t.get("alias", "?")
+            url = t.get("url", "?")
+            via = t.get("via", "?")
+            pid = t.get("pid")
+            alive = False
+            if pid:
+                try:
+                    os.kill(pid, 0)
+                    alive = True
+                except OSError:
+                    pass
+            status = _green("● live") if alive else _dim("○ dead")
+            print(f"  {_cyan(alias_t.ljust(16))}  {url}  {_dim(f'via {via}  pid {pid}')}  {status}")
+        return 0
+
+    if sub == "configure":
+        target = argv[1] if len(argv) > 1 else ""
+        if not target or target == "cloudflare":
+            print(_bold(_yellow("Cloudflare Tunnel (recommended — no account needed for quick tunnels)")))
+            print()
+            print(f"  {_cyan('Install:')}  brew install cloudflare/cloudflare/cloudflared")
+            print(f"  {_cyan('Docs:')}     https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/")
+            print(f"  {_cyan('Quick:')}    cloudflared tunnel --url http://localhost:8082")
+            print()
+            print(_dim("  Quick tunnels (trycloudflare.com) are free and need no account."))
+            print(_dim("  Named persistent tunnels require a free Cloudflare account."))
+            subprocess.run(["open", "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/"],
+                           check=False, stderr=subprocess.DEVNULL)
+        if not target or target == "ngrok":
+            if not target:
+                print()
+            print(_bold(_yellow("ngrok")))
+            print()
+            print(f"  {_cyan('Install:')}  brew install ngrok/ngrok/ngrok")
+            print(f"  {_cyan('Signup:')}   https://ngrok.com/signup")
+            print(f"  {_cyan('Auth:')}     ngrok config add-authtoken <YOUR_TOKEN>")
+            print(f"  {_cyan('Quick:')}    ngrok http 8082")
+            print()
+            print(_dim("  ngrok's free tier allows one active tunnel with a random subdomain."))
+            print(_dim("  Paid plans allow custom subdomains and multiple tunnels."))
+            subprocess.run(["open", "https://ngrok.com/signup"],
+                           check=False, stderr=subprocess.DEVNULL)
+        return 0
+
+    if sub == "start":
+        if len(argv) < 2:
+            print(_red("usage: mlx tunnel start <alias> [--via cloudflare|ngrok]"), file=sys.stderr)
+            return 2
+        alias_t = argv[1]
+        via = "ngrok"
+        if "--via" in argv:
+            _vi = argv.index("--via")
+            if _vi + 1 < len(argv):
+                via = argv[_vi + 1]
+        resolved = _resolve_server(alias_t)
+        if resolved is None:
+            print(_red(f"no running server matching {alias_t!r} — start it first with `mlx serve {alias_t}`"),
+                  file=sys.stderr)
+            return 1
+        _host, port_int = resolved
+        print(_dim(f"[mlx tunnel] starting {via} tunnel for {alias_t} (port {port_int})..."))
+        try:
+            if via == "ngrok":
+                url = _start_ngrok_tunnel(port_int, alias_t)
+            else:
+                url = _start_cloudflare_tunnel(port_int, alias_t)
+        except RuntimeError as e:
+            print(_red(str(e)), file=sys.stderr)
+            return 1
+        if not url:
+            print(_red(f"[mlx tunnel] could not obtain URL from {via}"), file=sys.stderr)
+            return 1
+        print(_green(f"[mlx tunnel] ↗  {url}"))
+        # Auto-register as a remote
+        _cmd_remote(["add", f"{alias_t}-public", url, "--model", alias_t])
+        return 0
+
+    if sub == "stop":
+        if len(argv) < 2:
+            print(_red("usage: mlx tunnel stop <alias>"), file=sys.stderr)
+            return 2
+        alias_t = argv[1]
+        tunnels = _read_tunnels()
+        entry = next((t for t in tunnels if t.get("alias") == alias_t), None)
+        if entry is None:
+            print(_red(f"no tunnel for {alias_t!r}"), file=sys.stderr)
+            return 1
+        pid = entry.get("pid")
+        if pid:
+            try:
+                os.kill(pid, 15)  # SIGTERM
+                print(_dim(f"[mlx tunnel] killed pid {pid}"))
+            except OSError:
+                print(_dim(f"[mlx tunnel] pid {pid} already gone"))
+        _write_tunnels([t for t in tunnels if t.get("alias") != alias_t])
+        # Also remove the auto-registered remote if present
+        remotes = _read_remotes()
+        remotes = [r for r in remotes if r.get("alias") != f"{alias_t}-public"]
+        _write_remotes(remotes)
+        print(_dim(f"[mlx tunnel] stopped tunnel for {alias_t!r}"))
+        return 0
+
+    print(_red(f"unknown: mlx tunnel {sub}"), file=sys.stderr)
+    return 2
 
 
 def _read_proxy_pidfile() -> dict | None:
@@ -475,8 +958,68 @@ def _read_proxy_pidfile() -> dict | None:
         return None
 
 
+def _proxy_env_toggle(on: bool, port: int = 8888) -> int:
+    """Add/uncomment or comment out ANTHROPIC_BASE_URL in ~/.zshrc."""
+    rc = Path.home() / ".zshrc"
+    url = f"http://localhost:{port}"
+    marker = "ANTHROPIC_BASE_URL"
+
+    lines = rc.read_text().splitlines(keepends=True) if rc.exists() else []
+
+    # Patterns we own: localhost URLs only (don't touch remote entries).
+    import re as _re
+    owned = _re.compile(r"^#?\s*export\s+ANTHROPIC_BASE_URL=http://localhost:\d+")
+
+    new_lines = []
+    found = False
+    for line in lines:
+        if owned.match(line):
+            found = True
+            if on:
+                # Uncomment — strip leading #/spaces before export.
+                new_lines.append(_re.sub(r"^#+\s*", "", line))
+            else:
+                # Comment out if not already.
+                stripped = line.lstrip()
+                if stripped.startswith("#"):
+                    new_lines.append(line)
+                else:
+                    new_lines.append("# " + line)
+        else:
+            new_lines.append(line)
+
+    if on and not found:
+        # Append a new export line.
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines.append("\n")
+        new_lines.append(f"export ANTHROPIC_BASE_URL={url}\n")
+
+    rc.write_text("".join(new_lines))
+
+    if on:
+        print(_green(f"[mlx proxy] ANTHROPIC_BASE_URL → {url}") + _dim(f"  (written to {rc})"))
+        print()
+        print(_dim("  Apply to this shell:"))
+        print(f"    export ANTHROPIC_BASE_URL={url}")
+    else:
+        print(_green("[mlx proxy] ANTHROPIC_BASE_URL cleared") + _dim(f"  (commented out in {rc})"))
+        print()
+        print(_dim("  Apply to this shell:"))
+        print(f"    unset ANTHROPIC_BASE_URL")
+    return 0
+
+
 def _cmd_proxy(argv: list[str]) -> int:
     """`mlx proxy [alias|stop|status]` — run the Claude API reverse-proxy."""
+    if argv and argv[0] == "on":
+        port = 8888
+        if len(argv) > 1 and argv[1].isdigit():
+            port = int(argv[1])
+        return _proxy_env_toggle(on=True, port=port)
+
+    if argv and argv[0] == "off":
+        return _proxy_env_toggle(on=False)
+
     if argv and argv[0] in ("stop", "status"):
         return _proxy_action(argv[0])
 
@@ -779,6 +1322,7 @@ _SERVER_PATTERN = re.compile(
     #   - mlx serve ... / mlx proxy ...    (via the /opt/homebrew/bin/mlx wrapper)
     #   - python -m mlx_lm server / mlx_lm.server
     #   - legacy serve_mtp.py / mlx-qwen-mtp/server.py
+    #   - llama-server / llama.cpp (llamacpp backend)
     r"(mlx_mtp\.server"
     r"|mlx_mtp\.proxy"
     r"|mlx_mtp\.cli\b.*\b(serve|proxy)\b"
@@ -787,7 +1331,9 @@ _SERVER_PATTERN = re.compile(
     r"|mlx_lm\.server"
     r"|\bmlx_lm\s+server\b"
     r"|serve_mtp\.py"
-    r"|mlx-qwen-mtp/server\.py)"
+    r"|mlx-qwen-mtp/server\.py"
+    r"|\bllama-server\b"
+    r"|\bllama\.cpp\b)"
 )
 
 
@@ -818,16 +1364,22 @@ def _find_servers() -> list[dict]:
         except ValueError:
             continue
         port_match = re.search(r"--port[= ](\d+)", args)
-        model_match = re.search(r"--model[= ](\S+)", args)
+        model_match = re.search(r"--model[= ](\S+)", args) or re.search(r"\s-m\s+(\S+)", args)
         # `serve` exposes /v1/chat/completions; `proxy` exposes /v1/messages.
         # Chat/query must filter to serve only — see _resolve_server.
         kind = "proxy" if re.search(r"\bproxy\b", args) else "serve"
+        # Detect backend from process args
+        if re.search(r"\bllama-server\b|\bllama\.cpp\b", args):
+            backend = "llamacpp"
+        else:
+            backend = "mlx"
         servers.append({
             "pid": pid_i,
             "port": port_match.group(1) if port_match else "?",
             "model": model_match.group(1) if model_match else "?",
             "args": args,
             "kind": kind,
+            "backend": backend,
         })
         seen_pids.add(pid_i)
 
@@ -860,6 +1412,29 @@ def _find_servers() -> list[dict]:
                     "args": args_out,
                     "kind": "proxy",
                 })
+
+    # Union with registered remotes — health-probed, no local pid.
+    from urllib.parse import urlparse as _urlparse
+    for rem in _read_remotes():
+        url = rem.get("url", "")
+        alias_r = rem.get("alias", "?")
+        try:
+            parsed = _urlparse(url)
+            r_host = parsed.hostname or "127.0.0.1"
+            r_port = parsed.port or 80
+        except Exception:
+            continue
+        if _server_health(r_host, r_port) is not None:
+            servers.append({
+                "pid": -1,
+                "port": str(r_port),
+                "model": rem.get("model") or alias_r,
+                "args": f"remote: {url}",
+                "kind": rem.get("kind", "serve"),
+                "backend": "remote",
+                "host": r_host,
+                "alias": alias_r,
+            })
     return servers
 
 
@@ -890,12 +1465,16 @@ def _shortname_for(model: str) -> str:
     base = _os.path.basename(m)
     if base == "current":
         base = _os.path.basename(_os.path.dirname(m))
-    # Fuzzy match: alias whose repo's basename appears in the local path
+    # Fuzzy match: alias whose repo basename or gguf path basename appears in the local path
     m_lower = m.lower()
     for preset in all_presets():
         repo_base = preset.repo.split("/")[-1].lower()
-        if repo_base in m_lower:
+        if repo_base and repo_base in m_lower:
             return preset.alias
+        if preset.path:
+            path_base = _os.path.basename(_os.path.expanduser(preset.path)).lower()
+            if path_base and path_base in m_lower:
+                return preset.alias
     # Last-resort: decode HF cache naming `models--org--name`
     if "--" in base:
         decoded = base.replace("models--", "").replace("--", "/", 1).replace("--", "/")
@@ -906,11 +1485,23 @@ def _shortname_for(model: str) -> str:
 
 
 def _render_servers(servers: list[dict], verbose: bool = False) -> None:
-    rows = [(_shortname_for(s["model"]), str(s["port"]), str(s["pid"]), s) for s in servers]
+    def _display_name(s: dict) -> str:
+        if s.get("alias"):
+            return s["alias"]
+        return _shortname_for(s.get("model", "?"))
+
+    def _display_pid(s: dict) -> str:
+        if s.get("backend") == "remote":
+            # Extract host from args "remote: <url>" or host field
+            url = s.get("args", "").removeprefix("remote: ")
+            return _dim(f"↗ {url}")
+        return _dim(str(s["pid"]))
+
+    rows = [(_display_name(s), str(s["port"]), s) for s in servers]
     name_w = max(len(r[0]) for r in rows)
     port_w = max(len(r[1]) for r in rows)
-    for name, port, pid, s in rows:
-        print(f"  {_cyan(name.ljust(name_w))}  {_green(port.rjust(port_w))}  {_dim(pid)}")
+    for name, port, s in rows:
+        print(f"  {_cyan(name.ljust(name_w))}  {_green(port.rjust(port_w))}  {_display_pid(s)}")
         if verbose:
             print(_dim(f"  {' ' * name_w}  {s['args']}"))
 
@@ -1037,10 +1628,14 @@ def _parse_model_memory_gb(repo_or_path: str | None) -> float | None:
     if not m:
         return None
     billion = float(m.group(1))
-    if "4bit" in name or "-q4" in name or "int4" in name:
+    if "4bit" in name or "-q4" in name or "int4" in name or "_q4_" in name or "q4_k" in name:
         bits = 4
-    elif "8bit" in name or "-q8" in name or "int8" in name:
+    elif "8bit" in name or "-q8" in name or "int8" in name or "_q8_" in name or "q8_k" in name:
         bits = 8
+    elif "5bit" in name or "_q5_" in name or "q5_k" in name:
+        bits = 5
+    elif "6bit" in name or "_q6_" in name or "q6_k" in name:
+        bits = 6
     elif "bf16" in name or "fp16" in name or "float16" in name:
         bits = 16
     elif "fp32" in name or "float32" in name:
@@ -1575,33 +2170,39 @@ def _resolve_server(alias_or_port: str | None, *, kind: str = "serve") -> tuple[
     if not servers:
         return None
 
-    def _healthy(port_str) -> tuple[str, int] | None:
+    def _healthy(s: dict) -> tuple[str, int] | None:
+        host = s.get("host", "127.0.0.1")
         try:
-            port = int(port_str)
-        except (TypeError, ValueError):
+            port = int(s["port"])
+        except (TypeError, ValueError, KeyError):
             return None
-        if _server_health("127.0.0.1", port) is None:
+        if _server_health(host, port) is None:
             return None
-        return ("127.0.0.1", port)
+        return (host, port)
+
+    def _matches(s: dict, name: str) -> bool:
+        # Explicit alias field (remotes, pidfile proxy) takes priority.
+        if s.get("alias") and s["alias"] == name:
+            return True
+        return _shortname_for(s.get("model", "")) == name
 
     if alias_or_port and alias_or_port.isdigit():
         for s in servers:
             if s["port"] == alias_or_port:
-                return _healthy(alias_or_port)
+                return _healthy(s)
         return None
 
     if alias_or_port:
-        # Collect all candidates, then return the first that's actually healthy.
         for s in servers:
-            if _shortname_for(s["model"]) == alias_or_port:
-                t = _healthy(s["port"])
+            if _matches(s, alias_or_port):
+                t = _healthy(s)
                 if t is not None:
                     return t
         return None
 
     # No hint — first healthy server
     for s in servers:
-        t = _healthy(s["port"])
+        t = _healthy(s)
         if t is not None:
             return t
     return None
@@ -1812,10 +2413,22 @@ DEVELOP_MAX_TOOL_ITERS = 8
 
 DEVELOP_SYSTEM_PROMPT = (
     "You are mlx-develop, a self-improvement assistant for the mlx_mtp project. "
-    "You have six tools: explore (orient yourself), explain (read code with "
-    "context), suggest (review a file with git blame), debug (gather evidence "
-    "for a symptom), commit (save work on the safety branch), tasks (manage "
-    "your own task list). All file paths must stay inside the project root. "
+    "You have eleven tools:\n"
+    "  explore   — orient: top-level structure, recent commits\n"
+    "  explain   — read code with line-range context\n"
+    "  suggest   — review a file with git blame history\n"
+    "  debug     — gather symbol and grep evidence for a symptom\n"
+    "  commit    — save work on the safety branch\n"
+    "  tasks     — manage your persistent task list\n"
+    "  reflect   — self-portrait: see your own tool registry, session, tasks; "
+    "aspect='source' reads this very module\n"
+    "  ask_claude — consult Claude (frontier model) for design judgment, "
+    "architecture tradeoffs, or any analysis beyond your local capacity\n"
+    "  journal   — persistent insight log across sessions; record what you learn\n"
+    "  test      — run pytest and verify your changes close the evaluation loop\n"
+    "  write_tool — define a new tool at runtime; with persist=True it joins "
+    "the registry permanently\n"
+    "All file paths must stay inside the project root. "
     "Be concise. When the task is done, reply with a one-paragraph summary."
 )
 
@@ -3243,6 +3856,130 @@ def _cmd_model(argv: list[str]) -> int:
     return 2
 
 
+def _cmd_remote(argv: list[str]) -> int:
+    """`mlx remote` — register remote OpenAI-compatible servers so they appear in mlx status."""
+    if not argv or argv[0] in ("-h", "--help"):
+        print(_bold(_yellow("mlx remote")) + " — manage remote inference servers")
+        print()
+        print(_bold(_yellow("Subcommands")))
+        print(f"  {_cyan('add')}    <alias> <url> [--model <name>]  register a remote server")
+        print(f"  {_cyan('remove')} <alias>                          unregister")
+        print(f"  {_cyan('list')}                                    show all registered remotes")
+        print(f"  {_cyan('test')}   <alias>                          health-probe a remote")
+        print()
+        print(_bold(_yellow("Examples")))
+        print(f"  mlx remote add gpu-server http://192.168.1.50:8082 --model llama")
+        print(f"  mlx remote add cloud https://myserver.com:8080")
+        print(f"  mlx remote list")
+        print(f"  mlx remote test gpu-server")
+        print(f"  mlx remote remove gpu-server")
+        print()
+        print(_dim("  Once registered, remotes appear in `mlx status` when reachable."))
+        print(_dim("  Use the alias with `mlx chat gpu-server`, `mlx proxy --backend gpu-server`, etc."))
+        return 0
+
+    sub = argv[0]
+
+    if sub == "add":
+        if len(argv) < 3:
+            print(_red("usage: mlx remote add <alias> <url> [--model <name>]"),
+                  file=sys.stderr)
+            return 2
+        alias_r = argv[1]
+        url = argv[2]
+        model_name = None
+        if "--model" in argv:
+            i = argv.index("--model")
+            if i + 1 < len(argv):
+                model_name = argv[i + 1]
+        # Validate URL has a parseable host
+        from urllib.parse import urlparse as _up
+        parsed = _up(url)
+        if not parsed.hostname:
+            print(_red(f"invalid URL: {url!r} — expected http://host:port"),
+                  file=sys.stderr)
+            return 1
+        remotes = _read_remotes()
+        # Replace if alias already exists
+        remotes = [r for r in remotes if r.get("alias") != alias_r]
+        entry: dict = {"alias": alias_r, "url": url}
+        if model_name:
+            entry["model"] = model_name
+        remotes.append(entry)
+        _write_remotes(remotes)
+        # Quick connectivity check
+        r_host = parsed.hostname
+        r_port = parsed.port or 80
+        health = _server_health(r_host, r_port)
+        if health is not None:
+            print(_green(f"[mlx remote] registered {alias_r!r}") + _dim(f"  ({url})  ✓ reachable"))
+        else:
+            print(_yellow(f"[mlx remote] registered {alias_r!r}") + _dim(f"  ({url})  (not reachable now — will appear in status when online)"))
+        return 0
+
+    if sub in ("remove", "rm"):
+        if len(argv) < 2:
+            print(_red("usage: mlx remote remove <alias>"), file=sys.stderr)
+            return 2
+        alias_r = argv[1]
+        remotes = _read_remotes()
+        before = len(remotes)
+        remotes = [r for r in remotes if r.get("alias") != alias_r]
+        if len(remotes) == before:
+            print(_red(f"no remote named {alias_r!r}"), file=sys.stderr)
+            return 1
+        _write_remotes(remotes)
+        print(_dim(f"[mlx remote] removed {alias_r!r}"))
+        return 0
+
+    if sub in ("list", "ls", ""):
+        remotes = _read_remotes()
+        if not remotes:
+            print(_dim("No remotes registered.  Use: mlx remote add <alias> <url>"))
+            return 0
+        from urllib.parse import urlparse as _up
+        for r in remotes:
+            alias_r = r.get("alias", "?")
+            url = r.get("url", "?")
+            model_r = r.get("model", "")
+            try:
+                parsed = _up(url)
+                health = _server_health(parsed.hostname or "", parsed.port or 80)
+                status = _green("● reachable") if health else _dim("○ offline")
+            except Exception:
+                status = _dim("○ unknown")
+            model_str = _dim(f"  [{model_r}]") if model_r else ""
+            print(f"  {_cyan(alias_r.ljust(16))}  {url}{model_str}  {status}")
+        return 0
+
+    if sub == "test":
+        if len(argv) < 2:
+            print(_red("usage: mlx remote test <alias>"), file=sys.stderr)
+            return 2
+        alias_r = argv[1]
+        remotes = _read_remotes()
+        entry = next((r for r in remotes if r.get("alias") == alias_r), None)
+        if entry is None:
+            print(_red(f"no remote named {alias_r!r}"), file=sys.stderr)
+            return 1
+        from urllib.parse import urlparse as _up
+        url = entry.get("url", "")
+        parsed = _up(url)
+        r_host = parsed.hostname or ""
+        r_port = parsed.port or 80
+        health = _server_health(r_host, r_port)
+        if health:
+            print(_green(f"✓ {alias_r} ({url}) is reachable"))
+            print(_dim(f"  /health response: {health}"))
+        else:
+            print(_red(f"✗ {alias_r} ({url}) is not reachable"))
+            return 1
+        return 0
+
+    print(_red(f"unknown: mlx remote {sub}"), file=sys.stderr)
+    return 2
+
+
 def _cmd_context(argv: list[str]) -> int:
     """`mlx context` — manage reusable context blocks injected as system messages."""
     from mlx_mtp import context as _ctx
@@ -3574,6 +4311,8 @@ _COMMANDS = {
     "tool": _cmd_tool,  # singular form: add/edit/inspect/remove/run/schema
     "model": _cmd_model,  # manage persistent default
     "context": _cmd_context,  # manage reusable context blocks
+    "remote": _cmd_remote,  # register remote OpenAI-compatible servers
+    "tunnel": _cmd_tunnel,  # expose servers via cloudflare / ngrok tunnels
 }
 
 
@@ -3593,6 +4332,8 @@ _SUBCOMMAND_GROUPS = [
         ("model",         "Manage the persistent default model (get/set/clear)"),
         ("context",       "Manage context blocks injected into chat (mlx context list|add|default)"),
         ("memory",        "Show memory usage (mlx memory health | heal for checks & cleanup)"),
+        ("remote",        "Register remote servers (mlx remote add <alias> <url>)"),
+        ("tunnel",        "Expose servers publicly via cloudflare or ngrok (mlx tunnel start <alias>)"),
     ]),
     ("Develop", [
         ("develop",       "Self-development suite (mlx develop [chat|toolkit|<prompt>])"),

@@ -8,6 +8,7 @@ Used by:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 
@@ -18,6 +19,8 @@ class ModelPreset:
     description: str          # one-liner
     good_as_draft: bool = False  # small enough to use with --draft-model
     tags: tuple[str, ...] = field(default_factory=tuple)
+    backend: str = "mlx"           # "mlx" | "llamacpp"
+    path: str | None = None        # local path for llamacpp (.gguf file or dir)
 
 
 _PRESETS: list[ModelPreset] = [
@@ -76,6 +79,24 @@ _PRESETS: list[ModelPreset] = [
         good_as_draft=True,
         tags=("llama", "1b", "draft"),
     ),
+    # llama.cpp backends — path points to a local .gguf file
+    ModelPreset(
+        alias="llama-cpp",
+        repo="",
+        description="Llama-3.3-70B Q4_K_M via llama.cpp (set path= or use --model)",
+        path="~/models/Llama-3.3-70B-Instruct-Q4_K_M.gguf",
+        backend="llamacpp",
+        tags=("llama", "70b", "llamacpp"),
+    ),
+    ModelPreset(
+        alias="llama-cpp-small",
+        repo="",
+        description="Llama-3.2-3B Q4_K_M via llama.cpp",
+        path="~/models/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+        backend="llamacpp",
+        good_as_draft=True,
+        tags=("llama", "3b", "llamacpp", "draft"),
+    ),
 ]
 
 
@@ -101,7 +122,16 @@ def draft_presets() -> list[ModelPreset]:
     return [p for p in _PRESETS if p.good_as_draft]
 
 
+def by_backend(backend: str) -> list[ModelPreset]:
+    """Return all presets for a given backend."""
+    return [p for p in _PRESETS if p.backend == backend]
+
+
 def resolve(alias_or_repo: str) -> str:
-    """Resolve an alias to a full HF repo. Pass-through for unknown values."""
+    """Resolve an alias to a full HF repo or local path. Pass-through for unknown values."""
     p = by_alias(alias_or_repo)
-    return p.repo if p else alias_or_repo
+    if p is None:
+        return alias_or_repo
+    if p.backend == "llamacpp":
+        return os.path.expanduser(p.path) if p.path else alias_or_repo
+    return p.repo
