@@ -129,6 +129,11 @@ def _cmd_serve(argv: list[str]) -> int:
     if argv and argv[0] == "--help-full":
         argv = ["--help"]
 
+    # Local flags — extract before any other processing so they don't reach mlx_lm argparse.
+    dry_run = "--dry" in argv or "--dry-run" in argv
+    force = "--force" in argv or bool(os.environ.get("MLX_FORCE"))
+    argv = [a for a in argv if a not in ("--dry", "--dry-run", "--force")]
+
     # Default: background. Pass --fg / --foreground to run inline.
     foreground = bool(os.environ.get("_MLX_SERVE_FG"))
     if "--foreground" in argv or "--fg" in argv:
@@ -179,9 +184,12 @@ def _cmd_serve(argv: list[str]) -> int:
             if i + 1 < len(argv):
                 argv[i + 1] = resolve(argv[i + 1])
 
-    # Enable tool calling by default unless user overrides --chat-template-args
-    if "--chat-template-args" not in argv:
-        argv = argv + ["--chat-template-args", '{"enable_tools": true}']
+    # Tool-calling: do NOT force enable_tools=true at startup. The qwen/llama
+    # chat templates inject `<tool_call>...</tool_call>` priming markers when
+    # this flag is on, which makes the model emit malformed tool-call XML on
+    # plain chat turns when the request didn't pass any tools. Let mlx-lm
+    # activate the tool path naturally when a request supplies `tools=[...]`.
+    # User can still pass --chat-template-args explicitly to override.
 
     # Quieter default: suppress HF progress bars, deprecation warnings, and INFO-level HTTP logs
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
@@ -224,17 +232,59 @@ def _cmd_serve(argv: list[str]) -> int:
     else:
         argv = argv + ["--port", str(chosen_port)]
 
-    # Background mode: respawn self with _MLX_SERVE_FG=1, detached
+    # Resolve alias + model repo + port up front — needed for --dry and the memory guard.
+    from mlx_mtp.models_registry import by_repo
+    model_repo = None
+    if "--model" in argv:
+        i = argv.index("--model")
+        if i + 1 < len(argv):
+            model_repo = argv[i + 1]
+    alias = None
+    if model_repo:
+        p = by_repo(model_repo)
+        alias = p.alias if p else model_repo.split("/")[-1]
+    alias = alias or "server"
+    log_path = Path(os.path.expanduser(f"~/.mlx/logs/serve-{alias}.log"))
+
+    # --dry: show the plan and exit before spawning or entering foreground serve.
+    if dry_run:
+        child_cmd = [sys.executable, "-m", "mlx_mtp", "serve", "--fg"] + argv
+        snap = _memory_snapshot(model_repo)
+        print(_bold(_yellow("[mlx] dry run — would launch:")))
+        print(f"  {_cyan('alias')}     {alias}")
+        print(f"  {_cyan('model')}     {model_repo or _dim('(none)')}")
+        print(f"  {_cyan('port')}      {chosen_port}")
+        print(f"  {_cyan('log')}       {log_path}")
+        print(f"  {_cyan('mode')}      {'foreground' if foreground else 'background'}")
+        import shlex as _shlex
+        print(f"  {_cyan('cmd')}       {_shlex.join(child_cmd)}")
+        est = snap["est_gb"]
+        free, total, existing = snap["free_gb"], snap["total_gb"], snap["existing_gb"]
+        est_s = f"~{est:.1f} GB" if est is not None else _dim("(unknown)")
+        print(f"  {_cyan('memory')}    est={est_s}  free={free:.1f} GB  total={total:.1f} GB"
+              + (_dim(f"  existing_mlx={existing:.1f} GB") if existing >= 0.5 else ""))
+        # Show what the memory guard would decide.
+        guard = _memory_guard(model_repo, alias) if not force else None
+        if guard is not None:
+            print(f"  {_red('guard')}     would refuse: {guard['message']}")
+            print(f"            {_yellow('hint:')} {guard['hint']}")
+        elif force:
+            print(f"  {_yellow('guard')}     bypassed (--force)")
+        else:
+            print(f"  {_green('guard')}     ok")
+        return 0
+
+    # OOM safeguard — runs for new background launches, skipped for foreground respawn or --force.
+    if not foreground and not force:
+        guard = _memory_guard(model_repo, alias)
+        if guard is not None:
+            print(_red(guard["message"]), file=sys.stderr)
+            print(_yellow(f"  hint: {guard['hint']}"), file=sys.stderr)
+            print(_dim("  override with --force or MLX_FORCE=1"), file=sys.stderr)
+            return 1
+
+    # Background mode: respawn self with _MLX_SERVE_FG=1, detached, and stream phase transitions.
     if not foreground:
-        from mlx_mtp.models_registry import by_repo
-        alias = None
-        if "--model" in argv:
-            i = argv.index("--model")
-            if i + 1 < len(argv):
-                p = by_repo(argv[i + 1])
-                alias = p.alias if p else argv[i + 1].split("/")[-1]
-        alias = alias or "server"
-        log_path = Path(os.path.expanduser(f"~/.mlx/logs/serve-{alias}.log"))
         log_path.parent.mkdir(parents=True, exist_ok=True)
         env = {**os.environ, "_MLX_SERVE_FG": "1"}
         with open(log_path, "w") as log:
@@ -244,16 +294,94 @@ def _cmd_serve(argv: list[str]) -> int:
                 stdin=subprocess.DEVNULL,
                 start_new_session=True, env=env,
             )
-        # Wait for health
-        port_hint = None
-        if "--port" in argv:
-            i = argv.index("--port")
-            if i + 1 < len(argv):
-                port_hint = argv[i + 1]
-        print(_yellow(f"[mlx] starting {alias} in background (pid {proc.pid})"))
-        print(_dim(f"       log:  {log_path}"))
-        print(_dim(f"       stop: mlx stop {proc.pid}  |  status: mlx servers"))
-        return 0
+        print(_yellow(f"[mlx] {alias} starting") + _dim(f"  (pid {proc.pid}, port {chosen_port})"))
+
+        # Each phase prints its own line with color + elapsed time. Detection is
+        # substring-based against the log tail.
+        _PHASES = [
+            ("loading ",            "loading weights"),
+            ("patch_model applied", "kernels compiled (V5 mx.compile)"),
+            ("MTP bank ready",      "MTP bank ready"),
+            ("MTP warmup done",     "warmup done — starting HTTP server"),
+        ]
+
+        import time as _time
+        timeout_s = 180
+        t0 = _time.time()
+        deadline = t0 + timeout_s
+        seen: set[str] = set()
+        halt_reason: str | None = None
+        last_phase_label = ""
+        user_interrupted = False
+
+        try:
+            while _time.time() < deadline:
+                # Early exit check — the subprocess died before becoming healthy.
+                if proc.poll() is not None:
+                    halt_reason = f"process exited early (code {proc.returncode})"
+                    break
+
+                # Print any new phase transitions (one line each, in order).
+                try:
+                    log_text = log_path.read_text()
+                except OSError:
+                    log_text = ""
+                for marker, label in _PHASES:
+                    if marker in log_text and marker not in seen:
+                        seen.add(marker)
+                        elapsed = _time.time() - t0
+                        print(f"  {_cyan('•')} {_dim(f'[{elapsed:5.1f}s]')} {_green(label)}")
+                        last_phase_label = label
+
+                # Probe the port we assigned. No ps-grep — more robust than _resolve_server.
+                if _server_health("127.0.0.1", chosen_port) is not None:
+                    elapsed = _time.time() - t0
+                    print(_green(f"[mlx] {alias} ready")
+                          + _dim(f"  (port {chosen_port}, pid {proc.pid}, {elapsed:.1f}s)"))
+                    print(_dim(f"       log:  {log_path}"))
+                    print(_dim(f"       stop: mlx stop {proc.pid}  |  chat: mlx chat {alias}"))
+                    return 0
+
+                _time.sleep(0.3)
+        except KeyboardInterrupt:
+            user_interrupted = True
+            halt_reason = "interrupted by user (Ctrl-C)"
+
+        if halt_reason is None:
+            halt_reason = f"timeout after {timeout_s}s"
+            if last_phase_label:
+                halt_reason += f" (last phase: {last_phase_label})"
+            else:
+                halt_reason += " (no phase markers — stuck before weight load?)"
+
+        # Reap the orphan subprocess so we don't leak a multi-GB model load.
+        # Without this, every failed/cancelled `mlx serve` leaves a ~16+ GB
+        # background python alive — which is how the machine OOM'd earlier.
+        if proc.poll() is None:
+            print(_dim(f"       stopping orphan pid {proc.pid}..."), file=sys.stderr)
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+            except Exception as e:
+                print(_dim(f"       (kill failed: {e})"), file=sys.stderr)
+
+        label = "interrupted" if user_interrupted else "halted"
+        print(_red(f"[mlx] {alias} {label}: {halt_reason}"), file=sys.stderr)
+        # Show log tail so the user sees the actual error.
+        try:
+            tail = log_path.read_text().splitlines()[-20:]
+            if tail:
+                print(_dim("       ── log tail ──"), file=sys.stderr)
+                for ln in tail:
+                    print(_dim(f"       {ln}"), file=sys.stderr)
+        except OSError:
+            pass
+        print(_dim(f"       full log: {log_path}"), file=sys.stderr)
+        return 130 if user_interrupted else 1
 
     from mlx_mtp.server.serve import main as serve_main
     sys.argv = ["mlx-serve"] + argv
@@ -323,6 +451,268 @@ def _handle_serve_error(e: Exception) -> None:
         traceback.print_exception(type(e), e, e.__traceback__, file=sys.stderr)
 
 
+# ───────────────────── in-tree Claude Messages API proxy ─────────────────
+# `mlx proxy` runs mlx_mtp.proxy as a Claude-format API endpoint, backed by
+# any of our model presets. No external venv, no `uv`, no pyproject pinning —
+# we share the same Python env as the rest of mlx_mtp (so the local mlx-lm
+# fork is automatically used). Pidfile-tracked at ~/.mlx/proxy.pid.
+
+_PROXY_PID = Path.home() / ".mlx/proxy.pid"
+_PROXY_LOG = Path.home() / ".mlx/logs/proxy.log"
+
+
+def _read_proxy_pidfile() -> dict | None:
+    if not _PROXY_PID.exists():
+        return None
+    try:
+        lines = _PROXY_PID.read_text().splitlines()
+        return {
+            "pid": int(lines[0]),
+            "port": int(lines[1]) if len(lines) > 1 else None,
+            "alias": lines[2] if len(lines) > 2 else "?",
+        }
+    except Exception:
+        return None
+
+
+def _cmd_proxy(argv: list[str]) -> int:
+    """`mlx proxy [alias|stop|status]` — run the Claude API reverse-proxy."""
+    if argv and argv[0] in ("stop", "status"):
+        return _proxy_action(argv[0])
+
+    ap = argparse.ArgumentParser(
+        prog="mlx proxy",
+        description="Claude Messages API reverse-proxy onto a running mlx serve",
+        epilog=(
+            "The proxy translates /v1/messages → /v1/chat/completions and forwards\n"
+            "to a backend `mlx serve` (no model loaded in the proxy itself).\n\n"
+            "Examples:\n"
+            "  mlx proxy              # auto-pick first running serve as backend\n"
+            "  mlx proxy llama        # use the running llama serve\n"
+            "  mlx proxy --backend http://127.0.0.1:8081\n"
+            "  mlx proxy --dry        # preview launch plan\n"
+            "  mlx proxy stop         # stop running proxy\n\n"
+            "Then point Claude Code at it:\n"
+            "  export ANTHROPIC_BASE_URL=http://localhost:8888\n"
+            "  claude\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("alias", nargs="?", help="Backend serve alias (e.g. llama, qwen)")
+    ap.add_argument("--backend", help="Explicit backend URL (overrides alias)")
+    ap.add_argument("--port", type=int, default=8888, help="Listen port (default: 8888)")
+    ap.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    ap.add_argument("--api-name", default="claude-4-sonnet-20250514",
+                    help="Claude model id reported in responses")
+    ap.add_argument("--fg", "--foreground", dest="fg", action="store_true",
+                    help="Run inline (don't background)")
+    ap.add_argument("--dry", "--dry-run", dest="dry", action="store_true",
+                    help="Preview launch plan without spawning")
+    args = ap.parse_args(argv)
+
+    # Resolve the backend URL.
+    backend_url: str | None = None
+    backend_alias = args.alias or "?"
+    if args.backend:
+        backend_url = args.backend.rstrip("/")
+        backend_alias = args.alias or "(custom)"
+    elif args.alias:
+        target = _resolve_server(args.alias, kind="serve")
+        if target is None:
+            print(_red(f"no `mlx serve {args.alias}` is running"), file=sys.stderr)
+            print(_dim(f"  start it first: mlx serve {args.alias}"), file=sys.stderr)
+            return 1
+        backend_url = f"http://{target[0]}:{target[1]}"
+    else:
+        # Auto-pick the first running serve.
+        target = _resolve_server(None, kind="serve")
+        if target is None:
+            print(_red("no `mlx serve` running — start one first or pass --backend URL"),
+                  file=sys.stderr)
+            return 1
+        backend_url = f"http://{target[0]}:{target[1]}"
+        # Derive an alias label from the serve's model
+        for s in _find_servers():
+            if s.get("kind") == "serve" and str(s["port"]) == str(target[1]):
+                backend_alias = _shortname_for(s["model"])
+                break
+
+    child_env = {
+        **os.environ,
+        "_MLX_PROXY_FG": "1",
+        "MLX_PROXY_BACKEND_URL": backend_url,
+        "MLX_PROXY_API_NAME": args.api_name,
+        "MLX_PROXY_HOST": args.host,
+        "MLX_PROXY_PORT": str(args.port),
+    }
+    child_cmd = [sys.executable, "-m", "mlx_mtp", "proxy", "--fg",
+                 "--backend", backend_url,
+                 "--port", str(args.port), "--host", args.host,
+                 "--api-name", args.api_name]
+
+    if args.dry:
+        print(_bold(_yellow("[mlx proxy] dry run — would launch:")))
+        print(f"  {_cyan('backend')}   {backend_url}  " + _dim(f"({backend_alias})"))
+        print(f"  {_cyan('api_name')}  {args.api_name}")
+        print(f"  {_cyan('host')}      {args.host}")
+        print(f"  {_cyan('port')}      {args.port}")
+        print(f"  {_cyan('log')}       {_PROXY_LOG}")
+        print(f"  {_cyan('mode')}      {'foreground' if args.fg else 'background'}")
+        import shlex as _shlex
+        print(f"  {_cyan('cmd')}       {_shlex.join(child_cmd)}")
+        print(f"  {_cyan('memory')}    ~50 MB  " + _dim("(reverse-proxy — no model loaded)"))
+        return 0
+
+    # Foreground respawn — actually run the proxy in this process.
+    if args.fg or os.environ.get("_MLX_PROXY_FG"):
+        from mlx_mtp.proxy import main as proxy_main
+        try:
+            proxy_main(
+                backend_url=os.environ.get("MLX_PROXY_BACKEND_URL", backend_url),
+                host=os.environ.get("MLX_PROXY_HOST", args.host),
+                port=int(os.environ.get("MLX_PROXY_PORT", str(args.port))),
+                api_name=os.environ.get("MLX_PROXY_API_NAME", args.api_name),
+            )
+        except KeyboardInterrupt:
+            print(_dim("\n[mlx proxy] interrupted"))
+            return 130
+        return 0
+
+    # Refuse a second proxy on top of an existing live one
+    existing = _read_proxy_pidfile()
+    if existing:
+        try:
+            os.kill(existing["pid"], 0)
+            print(_red(f"proxy already running: {existing['alias']} pid={existing['pid']} "
+                       f"port={existing['port']}"), file=sys.stderr)
+            print(_dim("  stop it first: mlx proxy stop"), file=sys.stderr)
+            return 1
+        except OSError:
+            _PROXY_PID.unlink(missing_ok=True)
+
+    _PROXY_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(_PROXY_LOG, "w") as log:
+        proc = subprocess.Popen(
+            child_cmd,
+            stdout=log, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True, env=child_env,
+        )
+    _PROXY_PID.write_text(f"{proc.pid}\n{args.port}\n{backend_alias}\n")
+    print(_yellow(f"[mlx proxy] starting") + _dim(f"  (→ {backend_alias} at {backend_url}, pid {proc.pid}, port {args.port})"))
+
+    _PHASES = [
+        ("reverse-proxy →",   "proxy initialized"),
+        ("backend healthy",   "backend reachable"),
+        ("starting on http",  "uvicorn started"),
+    ]
+    import time as _time
+    timeout_s = 30  # reverse-proxy starts in <2s; no model to load
+    t0 = _time.time()
+    deadline = t0 + timeout_s
+    seen: set[str] = set()
+    halt_reason: str | None = None
+    user_interrupted = False
+
+    try:
+        while _time.time() < deadline:
+            if proc.poll() is not None:
+                halt_reason = f"process exited early (code {proc.returncode})"
+                break
+            try:
+                log_text = _PROXY_LOG.read_text()
+            except OSError:
+                log_text = ""
+            for marker, label in _PHASES:
+                if marker in log_text and marker not in seen:
+                    seen.add(marker)
+                    elapsed = _time.time() - t0
+                    print(f"  {_cyan('•')} {_dim(f'[{elapsed:5.1f}s]')} {_green(label)}")
+            if _server_health("127.0.0.1", args.port) is not None:
+                elapsed = _time.time() - t0
+                print(_green(f"[mlx proxy] {preset.alias} ready")
+                      + _dim(f"  (port {args.port}, pid {proc.pid}, {elapsed:.1f}s)"))
+                print(_dim(f"       log:  {_PROXY_LOG}"))
+                print(_dim(f"       use:  export ANTHROPIC_BASE_URL=http://localhost:{args.port}"))
+                print(_dim(f"       stop: mlx proxy stop"))
+                return 0
+            _time.sleep(0.4)
+    except KeyboardInterrupt:
+        user_interrupted = True
+        halt_reason = "interrupted by user (Ctrl-C)"
+
+    if halt_reason is None:
+        halt_reason = f"timeout after {timeout_s}s"
+
+    if proc.poll() is None:
+        print(_dim(f"       stopping orphan pid {proc.pid}..."), file=sys.stderr)
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+        except Exception:
+            pass
+    _PROXY_PID.unlink(missing_ok=True)
+
+    label = "interrupted" if user_interrupted else "halted"
+    print(_red(f"[mlx proxy] {label}: {halt_reason}"), file=sys.stderr)
+    try:
+        tail = _PROXY_LOG.read_text().splitlines()[-20:]
+        if tail:
+            print(_dim("       ── log tail ──"), file=sys.stderr)
+            for ln in tail:
+                print(_dim(f"       {ln}"), file=sys.stderr)
+    except OSError:
+        pass
+    print(_dim(f"       full log: {_PROXY_LOG}"), file=sys.stderr)
+    return 130 if user_interrupted else 1
+
+
+def _proxy_action(action: str) -> int:
+    """`mlx proxy stop|status` — manage the running proxy via its pidfile."""
+    info = _read_proxy_pidfile()
+    if info is None:
+        print(_dim("no proxy running."))
+        return 0
+
+    pid, port, alias = info["pid"], info["port"], info["alias"]
+    try:
+        os.kill(pid, 0)
+        alive = True
+    except OSError:
+        alive = False
+
+    if action == "status":
+        if not alive:
+            print(_yellow(f"proxy {alias} (pid {pid}) is not running — clearing pidfile"))
+            _PROXY_PID.unlink(missing_ok=True)
+            return 1
+        healthy = port is not None and _server_health("127.0.0.1", port) is not None
+        tag = _green("healthy") if healthy else _yellow("starting/dead")
+        print(f"  {_cyan(alias.ljust(12))}  pid={pid}  port={port}  {tag}")
+        print(_dim(f"  log: {_PROXY_LOG}"))
+        if healthy:
+            print(_dim(f"  use: export ANTHROPIC_BASE_URL=http://localhost:{port}"))
+        return 0 if healthy else 1
+
+    # action == "stop"
+    if not alive:
+        print(_dim(f"proxy {alias} (pid {pid}) already gone"))
+        _PROXY_PID.unlink(missing_ok=True)
+        return 0
+    try:
+        os.kill(pid, signal.SIGTERM)
+        print(_green(f"stopped proxy {alias}") + _dim(f"  (pid {pid}, port {port})"))
+    except PermissionError:
+        print(_red(f"pid {pid}: permission denied"), file=sys.stderr)
+        return 1
+    _PROXY_PID.unlink(missing_ok=True)
+    return 0
+
+
 def _cmd_bench(argv: list[str]) -> int:
     from mlx_mtp.bench.bench import main as bench_main
     sys.argv = ["mlx-benchmark"] + argv
@@ -368,17 +758,40 @@ def _cmd_gen(argv: list[str]) -> int:
 
 
 _SERVER_PATTERN = re.compile(
-    r"(mlx_mtp\.server|mlx_mtp\.cli\b.*\bserve\b|\bmlx\s+serve\b|mlx_lm\.server|mlx_lm\s+server\b|serve_mtp\.py|mlx-qwen-mtp/server\.py)"
+    # Match any of:
+    #   - python -m mlx_mtp serve ...      (-m <package> form; no dot)
+    #   - python -m mlx_mtp.cli serve ...
+    #   - python -m mlx_mtp.server
+    #   - python -m mlx_mtp proxy ...      (in-tree Claude Messages proxy)
+    #   - python -m mlx_mtp.proxy ...
+    #   - mlx serve ... / mlx proxy ...    (via the /opt/homebrew/bin/mlx wrapper)
+    #   - python -m mlx_lm server / mlx_lm.server
+    #   - legacy serve_mtp.py / mlx-qwen-mtp/server.py
+    r"(mlx_mtp\.server"
+    r"|mlx_mtp\.proxy"
+    r"|mlx_mtp\.cli\b.*\b(serve|proxy)\b"
+    r"|\bmlx_mtp\s+(serve|proxy)\b"
+    r"|\bmlx\s+(serve|proxy)\b"
+    r"|mlx_lm\.server"
+    r"|\bmlx_lm\s+server\b"
+    r"|serve_mtp\.py"
+    r"|mlx-qwen-mtp/server\.py)"
 )
 
 
 def _find_servers() -> list[dict]:
-    """Return a list of running MLX server processes."""
+    """Return a list of running MLX server/proxy processes.
+
+    Primary source: ps scan matching `_SERVER_PATTERN`.
+    Secondary source: union with the pidfile-tracked proxy at ~/.mlx/proxy.pid,
+    so a proxy whose argv doesn't match the regex is still counted (belt-and-suspenders).
+    """
     out = subprocess.run(
         ["ps", "-eo", "pid,args"], capture_output=True, text=True, check=True
     ).stdout.splitlines()[1:]
 
-    servers = []
+    servers: list[dict] = []
+    seen_pids: set[int] = set()
     for line in out:
         parts = line.strip().split(None, 1)
         if len(parts) != 2:
@@ -388,14 +801,53 @@ def _find_servers() -> list[dict]:
             continue
         if "grep" in args:
             continue
+        try:
+            pid_i = int(pid_s)
+        except ValueError:
+            continue
         port_match = re.search(r"--port[= ](\d+)", args)
         model_match = re.search(r"--model[= ](\S+)", args)
+        # `serve` exposes /v1/chat/completions; `proxy` exposes /v1/messages.
+        # Chat/query must filter to serve only — see _resolve_server.
+        kind = "proxy" if re.search(r"\bproxy\b", args) else "serve"
         servers.append({
-            "pid": int(pid_s),
+            "pid": pid_i,
             "port": port_match.group(1) if port_match else "?",
             "model": model_match.group(1) if model_match else "?",
             "args": args,
+            "kind": kind,
         })
+        seen_pids.add(pid_i)
+
+    # Union with pidfile-tracked proxy, if live and not already included.
+    info = _read_proxy_pidfile()
+    if info:
+        try:
+            pid_i = int(info.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid_i = 0
+        if pid_i and pid_i not in seen_pids:
+            # Verify the process actually exists (pidfiles get stale).
+            try:
+                os.kill(pid_i, 0)
+                alive = True
+            except (ProcessLookupError, PermissionError, OSError):
+                alive = False
+            if alive:
+                try:
+                    args_out = subprocess.check_output(
+                        ["ps", "-o", "args=", "-p", str(pid_i)], text=True
+                    ).strip()
+                except Exception:
+                    args_out = ""
+                port = info.get("port")
+                servers.append({
+                    "pid": pid_i,
+                    "port": str(port) if port else "?",
+                    "model": info.get("alias") or "?",
+                    "args": args_out,
+                    "kind": "proxy",
+                })
     return servers
 
 
@@ -501,6 +953,28 @@ def _model_context_length(model_path: str) -> int | None:
     return None
 
 
+def _format_context_bar(prompt_tokens: int, ctx_window: int | None, width: int = 50) -> str:
+    """Render a ctx-usage bar like `  ctx [████░░...] 3,421 / 32,768 tokens (10%)`."""
+    total = ctx_window if (ctx_window and ctx_window > 0) else 32768
+    unknown = not (ctx_window and ctx_window > 0)
+    used = max(0, int(prompt_tokens or 0))
+    frac = min(1.0, used / total) if total > 0 else 0.0
+    fill_w = int(round(width * frac))
+    fill_w = max(0, min(width, fill_w))
+    empty_w = width - fill_w
+    if frac < 0.5:
+        color = _green
+    elif frac < 0.8:
+        color = _yellow
+    else:
+        color = _red
+    block = "█"
+    bar = color(block * fill_w) + _dim("░" * empty_w)
+    pct = int(round(frac * 100))
+    total_label = f"{total:,}" + ("?" if unknown else "")
+    return f"  {_dim('ctx')} [{bar}]  {_bold(f'{used:,}')} / {total_label} tokens ({pct}%)"
+
+
 def _server_uptime(pid: int) -> str:
     try:
         out = subprocess.check_output(["ps", "-o", "etime=", "-p", str(pid)], text=True).strip()
@@ -510,16 +984,204 @@ def _server_uptime(pid: int) -> str:
 
 
 def _server_health(host: str, port: int) -> dict | None:
+    """Probe a server's `/health` endpoint.
+
+    Returns parsed JSON dict on success, None otherwise. We deliberately use
+    `/health` (a 1-line in-memory check) instead of `/v1/models`, because
+    `/v1/models` runs `huggingface_hub.scan_cache_dir()` which can crash on
+    a corrupted HF cache file — making the server look dead when it isn't.
+    """
     import json as _json
     from urllib import request
     # Probe localhost even if server binds 0.0.0.0
     for h in (host, "127.0.0.1", "localhost"):
         try:
-            with request.urlopen(f"http://{h}:{port}/v1/models", timeout=2) as r:
-                return _json.loads(r.read().decode())
+            with request.urlopen(f"http://{h}:{port}/health", timeout=2) as r:
+                body = r.read().decode()
+                try:
+                    return _json.loads(body)
+                except _json.JSONDecodeError:
+                    return {"status": "ok", "raw": body}
         except Exception:
             continue
     return None
+
+
+# ─────────────────────────── memory helpers ───────────────────────────
+# Used by the OOM safeguard, --dry output, and `mlx memory health/heal`.
+
+def _parse_model_memory_gb(repo_or_path: str | None) -> float | None:
+    """Estimate resident memory needed for a model from its repo name.
+
+    Parses '27B' / '70B' / '0.6B' param counts and '4bit'/'8bit'/'fp16' bit widths.
+    Returns GB including ~25% overhead for KV cache + activations, or None if
+    the name is unparseable.
+    """
+    if not repo_or_path:
+        return None
+    name = repo_or_path.lower()
+    # Param count: "27b", "70b", "0.6b" — but NOT "4bit"
+    m = re.search(r"(\d+(?:\.\d+)?)\s*b(?![a-z0-9])", name)
+    if not m:
+        return None
+    billion = float(m.group(1))
+    if "4bit" in name or "-q4" in name or "int4" in name:
+        bits = 4
+    elif "8bit" in name or "-q8" in name or "int8" in name:
+        bits = 8
+    elif "bf16" in name or "fp16" in name or "float16" in name:
+        bits = 16
+    elif "fp32" in name or "float32" in name:
+        bits = 32
+    else:
+        bits = 16
+    params_bytes = billion * 1e9 * (bits / 8)
+    return params_bytes * 1.25 / 1e9  # +25% for KV cache / activations / MLX buffers
+
+
+def _available_memory_gb() -> float:
+    """Best-effort available memory in GB (unified on Apple Silicon)."""
+    try:
+        import psutil  # type: ignore
+        return psutil.virtual_memory().available / 1e9
+    except ImportError:
+        pass
+    try:
+        page_size = int(subprocess.check_output(["sysctl", "-n", "hw.pagesize"], text=True).strip())
+        vm = subprocess.check_output(["vm_stat"], text=True)
+        free_pages = 0
+        for key in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
+            m = re.search(rf"{re.escape(key)}:\s+(\d+)", vm)
+            if m:
+                free_pages += int(m.group(1))
+        return free_pages * page_size / 1e9
+    except Exception:
+        return 0.0
+
+
+def _total_memory_gb() -> float:
+    try:
+        return int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip()) / 1e9
+    except Exception:
+        return 0.0
+
+
+def _rss_gb(pid: int) -> float:
+    try:
+        out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip()
+        return int(out) / 1024 / 1024 if out else 0.0  # KB → GB
+    except Exception:
+        return 0.0
+
+
+def _running_mlx_rss_gb() -> float:
+    return sum(_rss_gb(s["pid"]) for s in _find_servers())
+
+
+def _memory_snapshot(model_repo: str | None) -> dict:
+    return {
+        "est_gb": _parse_model_memory_gb(model_repo),
+        "free_gb": _available_memory_gb(),
+        "total_gb": _total_memory_gb(),
+        "existing_gb": _running_mlx_rss_gb(),
+    }
+
+
+def _memory_guard(model_repo: str | None, alias: str) -> dict | None:
+    """Return {message, hint} if launch should be blocked, else None.
+
+    Blocks when estimated model memory > 90% of currently-available memory.
+    Only fires when we can actually estimate the model size; unknown models
+    are allowed through.
+    """
+    snap = _memory_snapshot(model_repo)
+    est = snap["est_gb"]
+    if est is None:
+        return None
+    free = snap["free_gb"]
+    if free <= 0:
+        return None  # couldn't read memory; don't block
+    if est > free * 0.9:
+        existing = snap["existing_gb"]
+        if existing >= 1.0:
+            hint = f"stop existing mlx servers: mlx stop --all  (currently ~{existing:.1f} GB)"
+        else:
+            hint = "use a smaller model (e.g. mlx serve qwen-small) or --force to override"
+        return {
+            "message": (
+                f"[mlx] refusing to start {alias}: needs ~{est:.1f} GB but only "
+                f"{free:.1f} GB free of {snap['total_gb']:.1f} GB total"
+            ),
+            "hint": hint,
+            "snap": snap,
+        }
+    return None
+
+
+def _cmd_log(argv: list[str]) -> int:
+    """Show the server log — `mlx log [alias] [-f/--follow]`."""
+    ap = argparse.ArgumentParser(prog="mlx log", description="Show a server's log")
+    ap.add_argument("alias", nargs="?", help="Server alias (default: the one running)")
+    ap.add_argument("-f", "--follow", action="store_true", help="Stream new lines live (tail -f)")
+    ap.add_argument("-n", "--lines", type=int, default=40, help="Initial lines to show (default 40)")
+    args = ap.parse_args(argv)
+
+    # Resolve which log to read
+    alias = args.alias
+    if not alias:
+        servers = _find_servers()
+        if servers:
+            alias = _shortname_for(servers[0]["model"])
+        else:
+            # No running server — list what logs exist
+            log_dir = Path.home() / ".mlx/logs"
+            if log_dir.exists():
+                logs = sorted(log_dir.glob("serve-*.log"))
+                if logs:
+                    print(_yellow("No server running. Existing logs:"))
+                    for lg in logs:
+                        size = lg.stat().st_size / 1024
+                        print(f"  {_cyan(lg.stem.replace('serve-', '').ljust(16))}  {_dim(f'{size:.1f} KB')}  {_dim(str(lg))}")
+                    return 0
+            print(_red("No servers and no logs found."), file=sys.stderr)
+            return 1
+
+    log_path = Path.home() / f".mlx/logs/serve-{alias}.log"
+    if not log_path.exists():
+        print(_red(f"no log at {log_path}"), file=sys.stderr)
+        return 1
+
+    # Print the initial tail
+    try:
+        lines = log_path.read_text().splitlines()[-args.lines:]
+    except OSError as e:
+        print(_red(f"read failed: {e}"), file=sys.stderr)
+        return 1
+
+    print(_bold(_yellow(f"log: {alias}")) + _dim(f"  ({log_path})"))
+    print(_dim("─" * 60))
+    for ln in lines:
+        print(_dim(ln) if ln.startswith("mx.metal") or "deprecated" in ln.lower() else ln)
+
+    if not args.follow:
+        return 0
+
+    # Follow mode: open at end and stream
+    print(_dim("─ following ─ (Ctrl-C to stop)"))
+    import time as _time
+    try:
+        with open(log_path) as f:
+            f.seek(0, os.SEEK_END)
+            while True:
+                chunk = f.readline()
+                if chunk:
+                    sys.stdout.write(chunk)
+                    sys.stdout.flush()
+                else:
+                    _time.sleep(0.25)
+    except KeyboardInterrupt:
+        print()
+        return 0
 
 
 def _cmd_server(argv: list[str]) -> int:
@@ -886,9 +1548,16 @@ def _autostart_server(alias: str, timeout_s: int = 120) -> bool:
     return False
 
 
-def _resolve_server(alias_or_port: str | None) -> tuple[str, int] | None:
-    """Find a running mlx serve matching the alias. Returns (host, port) or None."""
-    servers = _find_servers()
+def _resolve_server(alias_or_port: str | None, *, kind: str = "serve") -> tuple[str, int] | None:
+    """Find a running server. Returns (host, port) or None.
+
+    `kind` filters by server type: "serve" (default) for /v1/chat/completions
+    endpoints, "proxy" for the Claude /v1/messages proxy. The proxy used to
+    leak into chat resolution and break `mlx chat` when both were running.
+    """
+    all_servers = _find_servers()
+    # Filter to the requested kind. Older entries without `kind` default to "serve".
+    servers = [s for s in all_servers if s.get("kind", "serve") == kind]
     if not servers:
         return None
     if alias_or_port and alias_or_port.isdigit():
@@ -904,11 +1573,13 @@ def _resolve_server(alias_or_port: str | None) -> tuple[str, int] | None:
                 except ValueError:
                     continue
         return None
-    # No hint — pick the first server
-    try:
-        return ("127.0.0.1", int(servers[0]["port"]))
-    except ValueError:
-        return None
+    # No hint — pick the first server with a valid integer port
+    for s in servers:
+        try:
+            return ("127.0.0.1", int(s["port"]))
+        except (ValueError, TypeError):
+            continue
+    return None
 
 
 def _http_chat(host: str, port: int, messages: list[dict], *, max_tokens: int = 1024,
@@ -953,10 +1624,13 @@ def _cmd_chat(argv: list[str]) -> int:
     # Resolve the model's shortname for the assistant prefix
     servers = _find_servers()
     model_name = args.alias or "mlx"
+    model_full = ""
     for s in servers:
         if str(s["port"]) == str(port):
             model_name = _shortname_for(s["model"])
+            model_full = s["model"]
             break
+    ctx_window = _model_context_length(model_full) if model_full else None
 
     messages: list[dict] = []
     system = args.system
@@ -966,12 +1640,30 @@ def _cmd_chat(argv: list[str]) -> int:
         except OSError as e:
             print(_red(f"Could not read --context {args.context}: {e}"), file=sys.stderr)
             return 1
+    # Auto-inject default context block if no explicit --system/--context.
+    if not system:
+        from mlx_mtp import context as _ctx
+        default_ctx = _ctx.get_default()
+        if default_ctx:
+            body = _ctx.read_context(default_ctx)
+            if body:
+                system = body
+                args_context_label = f"context:{default_ctx}"
+            else:
+                args_context_label = None
+        else:
+            args_context_label = None
+    else:
+        args_context_label = args.context
+
     if system:
         messages.append({"role": "system", "content": system})
 
-    header = _bold(_cyan(model_name))
-    if args.context:
-        header += _dim(f"  [context: {args.context}]")
+    # Display model name with first letter capitalized (Qwen, Llama, Huihui)
+    model_display = model_name.capitalize() if model_name else "MLX"
+    header = _bold(_cyan(model_display))
+    if args_context_label:
+        header += _dim(f"  [{args_context_label}]")
     if args.mtp:
         header += _dim("  [mtp]")
     # Upfront health probe
@@ -979,7 +1671,6 @@ def _cmd_chat(argv: list[str]) -> int:
         header += "  " + _red("[health: down]")
     print(header)
     print(_dim("Type 'exit' or Ctrl-D to quit.  '/clear' to reset history.  '/save FILE' to save transcript."))
-    print()
 
     try:
         import readline  # noqa: F401 — enables line editing / history
@@ -988,7 +1679,8 @@ def _cmd_chat(argv: list[str]) -> int:
 
     while True:
         try:
-            user = input(_bold(_green("you: ")))
+            # Empty prompt — terminal cursor is the only marker.
+            user = input("")
         except (EOFError, KeyboardInterrupt):
             print()
             break
@@ -1053,7 +1745,7 @@ def _cmd_chat(argv: list[str]) -> int:
             tps = completion_tok / _elapsed
         cached = usage.get("prompt_tokens_cached") or usage.get("cached_tokens") or usage.get("cache_hits")
 
-        print(_bold(_yellow(f"{model_name}: ")) + text)
+        print(_bold(_yellow(f"{model_display}:")) + text)
 
         # Stats line: tps · tokens · cache
         parts: list[str] = []
@@ -1068,9 +1760,466 @@ def _cmd_chat(argv: list[str]) -> int:
             parts.append(_dim(f"cache: {max(0, prompt_tok - len(text.split())):d}+ reused"))
         if parts:
             print(_dim("  ") + _dim(" · ").join(parts))
-        print()
+        if prompt_tok is not None:
+            print(_format_context_bar(prompt_tok, ctx_window))
         messages.append({"role": "assistant", "content": text})
     return 0
+
+
+# ─────────────────────────── mlx develop ─────────────────────────────────
+# Self-development suite. Defaults to llama (most reliable for code work right
+# now). Bare `mlx develop` shows the overview and auto-starts the server if
+# needed. Sub-commands and prompts get sensible defaults so the human doesn't
+# have to babysit flags while the model does the work.
+
+DEVELOP_DEFAULT_MODEL = "llama"
+DEVELOP_MAX_TOKENS = 2048
+DEVELOP_MAX_TOOL_ITERS = 8
+
+DEVELOP_SYSTEM_PROMPT = (
+    "You are mlx-develop, a self-improvement assistant for the mlx_mtp project. "
+    "You have six tools: explore (orient yourself), explain (read code with "
+    "context), suggest (review a file with git blame), debug (gather evidence "
+    "for a symptom), commit (save work on the safety branch), tasks (manage "
+    "your own task list). All file paths must stay inside the project root. "
+    "Be concise. When the task is done, reply with a one-paragraph summary."
+)
+
+
+def _develop_target(model: str, *, autostart: bool) -> tuple[str, int] | None:
+    """Resolve the develop server, optionally starting it. Returns (host, port)."""
+    target = _resolve_server(model)
+    if target is not None:
+        return target
+    if not autostart:
+        return None
+    if not _autostart_server(model):
+        return None
+    return _resolve_server(model)
+
+
+def _develop_overview(model: str, *, autostart: bool) -> int:
+    """Print the develop suite overview and (optionally) ensure the server is up."""
+    from mlx_mtp.fn_tools.develop import develop_tools, load_session
+    from mlx_mtp.models_registry import by_alias
+
+    preset = by_alias(model)
+    repo = preset.repo if preset else "?"
+    target = _develop_target(model, autostart=autostart)
+    server_line = (
+        _green(f"{model} on :{target[1]}  (✓ healthy)") if target
+        else _yellow(f"not running") + _dim("  (run `mlx develop` to start)")
+    )
+
+    tools = develop_tools()
+    tool_names = ", ".join(t.name for t in tools)
+    sess = load_session()
+    branch_line = (
+        _green(sess["branch"]) + _dim(f"  (from {sess.get('original_branch','?')})")
+        if sess.get("branch") else _dim("none  (created on first chat/one-shot)")
+    )
+
+    print(_bold(_yellow("mlx develop — self-development suite")))
+    print()
+    print(_bold("Status"))
+    print(f"  {_cyan('server')}     {server_line}")
+    print(f"  {_cyan('model')}      {model}  {_dim(f'({repo})')}")
+    print(f"  {_cyan('toolkit')}    {len(tools)} tools: {tool_names}")
+    print(f"  {_cyan('branch')}     {branch_line}")
+    print()
+    print(_bold("Commands"))
+    print(f"  {_cyan('mlx develop')}                      Show this overview (auto-starts server)")
+    print(f"  {_cyan('mlx develop status')}               Status only — never starts a server")
+    print(f"  {_cyan('mlx develop chat')}                 Interactive chat with toolkit")
+    one_shot_label = _cyan('mlx develop "<prompt>"')
+    print(f"  {one_shot_label}           One-shot dispatch with toolkit")
+    print(f"  {_cyan('mlx develop toolkit')}              List develop tools")
+    print(f"  {_cyan('mlx develop toolkit <name>')}       Show one tool's schema")
+    print(f"  {_cyan('mlx develop reset')}                Return to original branch (keeps safety branch)")
+    print()
+    print(_bold("Interface"))
+    print(f"  {_cyan('chat')}      REPL (default)")
+    print(f"  {_dim('tui')}       {_dim('— planned, not implemented')}")
+    print()
+    print(_bold("Defaults"))
+    print(f"  {_cyan('--model')}        {model}")
+    print(f"  {_cyan('--max-tokens')}   {DEVELOP_MAX_TOKENS}")
+    print(f"  {_cyan('--max-iters')}    {DEVELOP_MAX_TOOL_ITERS}  {_dim('(tool-call loop cap)')}")
+    return 0 if target is not None or not autostart else 1
+
+
+def _develop_toolkit(argv: list[str]) -> int:
+    """`mlx develop toolkit [name]` — list develop tools or show one."""
+    from mlx_mtp.fn_tools.develop import develop_tools, develop_by_name, develop_openai_specs
+    if not argv:
+        tools = develop_tools()
+        print(_bold(_yellow(f"develop toolkit ({len(tools)} tools):")))
+        name_w = max((len(t.name) for t in tools), default=4)
+        for t in tools:
+            desc = (t.description or "").splitlines()[0] if t.description else ""
+            print(f"  {_cyan(t.name.ljust(name_w))}  {_dim(desc)}")
+        print()
+        print(_dim("  show schema:  mlx develop toolkit <name>"))
+        return 0
+    name = argv[0]
+    t = develop_by_name(name)
+    if t is None:
+        print(_red(f"unknown develop tool: {name!r}"), file=sys.stderr)
+        return 1
+    import json as _json
+    spec = next((s for s in develop_openai_specs() if s.get("function", {}).get("name") == name), None)
+    print(_bold(_yellow(f"develop tool: {name}")))
+    print(_dim(t.description or ""))
+    print()
+    print(_dim("  schema:"))
+    print(_json.dumps(spec, indent=2) if spec else _dim("  (no schema)"))
+    return 0
+
+
+def _develop_call_tool(name: str, args: dict) -> dict:
+    """Run a develop tool and return a serializable result dict, even on error."""
+    from mlx_mtp.fn_tools.develop import call_develop_tool
+    try:
+        return call_develop_tool(name, args or {})
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def _develop_dispatch(host: str, port: int, model_alias: str, prompt: str,
+                      *, max_tokens: int = DEVELOP_MAX_TOKENS,
+                      max_iters: int = DEVELOP_MAX_TOOL_ITERS,
+                      messages: list[dict] | None = None) -> list[dict]:
+    """Run the develop tool-call loop. Returns updated message history."""
+    import json as _json
+    from urllib import request
+    from mlx_mtp.fn_tools.develop import develop_openai_specs
+
+    msgs: list[dict] = list(messages) if messages else [
+        {"role": "system", "content": DEVELOP_SYSTEM_PROMPT},
+    ]
+    msgs.append({"role": "user", "content": prompt})
+    tools = develop_openai_specs()
+
+    for iteration in range(max_iters):
+        body = _json.dumps({
+            "messages": msgs, "max_tokens": max_tokens, "tools": tools,
+        }).encode()
+        req = request.Request(
+            f"http://{host}:{port}/v1/chat/completions",
+            data=body, headers={"Content-Type": "application/json"},
+        )
+        with _Spinner(_dim(f"{model_alias} thinking (iter {iteration + 1}/{max_iters})")):
+            try:
+                with request.urlopen(req, timeout=600) as resp:
+                    payload = _json.loads(resp.read().decode())
+            except Exception as e:
+                print(_red(f"[develop] request failed: {e}"), file=sys.stderr)
+                return msgs
+
+        choice = payload.get("choices", [{}])[0]
+        msg = choice.get("message", {})
+        content = msg.get("content") or ""
+        tool_calls = msg.get("tool_calls") or []
+
+        # Always record the assistant turn (with tool_calls if any)
+        recorded: dict = {"role": "assistant", "content": content}
+        if tool_calls:
+            recorded["tool_calls"] = tool_calls
+        msgs.append(recorded)
+
+        if content:
+            print(_bold(_yellow(f"{model_alias}: ")) + content)
+
+        if not tool_calls:
+            return msgs
+
+        # Execute each tool call and append the results.
+        for tc in tool_calls:
+            fn = tc.get("function", {})
+            tname = fn.get("name", "?")
+            try:
+                targs = _json.loads(fn.get("arguments") or "{}")
+            except _json.JSONDecodeError:
+                targs = {}
+            print(f"  {_cyan('→ tool')}  {_bold(tname)}({_dim(_json.dumps(targs)[:80])})")
+            result = _develop_call_tool(tname, targs)
+            result_str = _json.dumps(result)
+            if "error" in result:
+                print(f"  {_red('  ! ')}{_dim(result_str[:200])}")
+            else:
+                print(f"  {_dim('  ← ')}{_dim(result_str[:200])}")
+            msgs.append({
+                "role": "tool",
+                "tool_call_id": tc.get("id", ""),
+                "name": tname,
+                "content": result_str,
+            })
+
+    print(_yellow(f"[develop] reached max_iters={max_iters} — stopping"), file=sys.stderr)
+    return msgs
+
+
+def _develop_chat(model: str, argv: list[str]) -> int:
+    """Interactive chat REPL with the develop toolkit."""
+    target = _develop_target(model, autostart=True)
+    if target is None:
+        print(_red(f"[develop] could not start {model}"), file=sys.stderr)
+        return 1
+    host, port = target
+    print(_bold(_yellow(f"mlx develop chat ({model} on :{port})")))
+    print(_dim("  toolkit auto-applied. Empty input or Ctrl-D to exit."))
+    msgs: list[dict] = [{"role": "system", "content": DEVELOP_SYSTEM_PROMPT}]
+    while True:
+        try:
+            line = input(_cyan("you> "))
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        prompt = line.strip()
+        if not prompt:
+            return 0
+        msgs = _develop_dispatch(host, port, model, prompt, messages=msgs)
+
+
+def _develop_reset() -> int:
+    """`mlx develop reset` — return to the original branch, leave safety branch intact."""
+    from mlx_mtp.fn_tools.develop import (
+        load_session, clear_session, git_current_branch, _git,
+    )
+    sess = load_session()
+    branch = sess.get("branch")
+    original = sess.get("original_branch")
+    if not branch:
+        print(_dim("no active develop session"))
+        return 0
+    print(_bold(_yellow("mlx develop reset")))
+    print(f"  {_cyan('safety branch')}  {branch}  {_dim('(preserved — use `git branch -D` to delete)')}")
+    print(f"  {_cyan('original')}       {original or '?'}")
+    cur = git_current_branch()
+    if original and cur != original:
+        r = _git("checkout", original)
+        if r.returncode != 0:
+            print(_red(f"  checkout failed: {r.stderr.strip()}"), file=sys.stderr)
+            return 1
+        print(_green(f"  → switched to {original}"))
+    else:
+        print(_dim(f"  already on {cur!r}"))
+    clear_session()
+    return 0
+
+
+def _develop_safety_preflight(argv: list[str]) -> int | None:
+    """Refuse if dirty without --accept-dirty; create+switch to a safety branch.
+
+    Returns None on success (or irrelevant), or an int exit code on refusal.
+    """
+    from mlx_mtp.fn_tools.develop import (
+        git_is_dirty, ensure_safety_branch, git_current_branch,
+    )
+
+    accept_dirty = "--accept-dirty" in argv
+    if accept_dirty:
+        argv[:] = [a for a in argv if a != "--accept-dirty"]
+
+    dirty, status = git_is_dirty()
+    cur = git_current_branch()
+    on_safety = cur.startswith("mlx-develop/")
+
+    if dirty and not on_safety and not accept_dirty:
+        print(_red("[develop] refusing to start: working tree is dirty"))
+        print(_dim("  commit, stash, or pass --accept-dirty to proceed"))
+        print()
+        print(_dim(status.rstrip()))
+        return 1
+
+    sess = ensure_safety_branch()
+    if "error" in sess:
+        print(_red(f"[develop] {sess['error']}"), file=sys.stderr)
+        return 1
+    print(_dim(f"[develop] safety branch: {sess.get('branch')}  (from {sess.get('original_branch','?')})"))
+    return None
+
+
+def _cmd_develop(argv: list[str]) -> int:
+    """`mlx develop` — self-development suite."""
+    if argv and argv[0] in ("-h", "--help"):
+        return _develop_overview(DEVELOP_DEFAULT_MODEL, autostart=False)
+    if not argv:
+        return _develop_overview(DEVELOP_DEFAULT_MODEL, autostart=True)
+
+    sub = argv[0]
+    if sub == "status":
+        return _develop_overview(DEVELOP_DEFAULT_MODEL, autostart=False)
+    if sub == "toolkit":
+        return _develop_toolkit(argv[1:])
+    if sub == "reset":
+        return _develop_reset()
+    if sub == "chat":
+        rc = _develop_safety_preflight(argv)
+        if rc is not None:
+            return rc
+        return _develop_chat(DEVELOP_DEFAULT_MODEL, argv[1:])
+
+    # Anything else → treat the entire argv as a one-shot prompt
+    rc = _develop_safety_preflight(argv)
+    if rc is not None:
+        return rc
+    target = _develop_target(DEVELOP_DEFAULT_MODEL, autostart=True)
+    if target is None:
+        print(_red(f"[develop] could not start {DEVELOP_DEFAULT_MODEL}"), file=sys.stderr)
+        return 1
+    host, port = target
+    prompt = " ".join(argv)
+    print(_bold(_yellow(f"mlx develop ({DEVELOP_DEFAULT_MODEL} on :{port})")))
+    _develop_dispatch(host, port, DEVELOP_DEFAULT_MODEL, prompt)
+    return 0
+
+
+# ─────────────────────────── mlx code ─────────────────────────────────────
+# Orchestration: bring up llama serve + qwen serve + Claude-format proxy
+# (backed by llama), then launch a Claude Code instance pointed at the proxy.
+# Implemented in 3 parts; this is Part 1 — readiness check only.
+
+CODE_PROXY_PORT = 8888
+CODE_SERVES = ("llama", "qwen")
+CODE_PROXY_BACKEND = "llama"
+
+
+def _claude_bin() -> str | None:
+    """Return path to the `claude` CLI if installed, else None."""
+    import shutil
+    return shutil.which("claude")
+
+
+def _code_readiness() -> dict:
+    """Snapshot what's needed to launch `mlx code`. No side effects."""
+    from mlx_mtp.models_registry import by_alias
+    proxy_info = _read_proxy_pidfile()
+    proxy_alive = False
+    if proxy_info:
+        try:
+            os.kill(proxy_info["pid"], 0)
+            proxy_alive = (
+                proxy_info.get("port") is not None
+                and _server_health("127.0.0.1", proxy_info["port"]) is not None
+            )
+        except OSError:
+            proxy_alive = False
+
+    serves = {}
+    for alias in CODE_SERVES:
+        target = _resolve_server(alias, kind="serve")
+        serves[alias] = {
+            "running": target is not None,
+            "port": target[1] if target else None,
+            "preset": by_alias(alias),
+        }
+
+    # Memory estimate: sum of any pieces NOT already running.
+    from mlx_mtp.cli import _parse_model_memory_gb  # self-import is fine
+    est_to_load_gb = 0.0
+    for alias, info in serves.items():
+        if not info["running"] and info["preset"]:
+            est_to_load_gb += _parse_model_memory_gb(info["preset"].repo) or 0
+    if not proxy_alive:
+        proxy_preset = by_alias(CODE_PROXY_BACKEND)
+        if proxy_preset:
+            est_to_load_gb += _parse_model_memory_gb(proxy_preset.repo) or 0
+
+    return {
+        "proxy": {
+            "alive": proxy_alive,
+            "port": proxy_info.get("port") if proxy_info else CODE_PROXY_PORT,
+            "alias": proxy_info.get("alias") if proxy_info else None,
+            "want_backend": CODE_PROXY_BACKEND,
+            "want_port": CODE_PROXY_PORT,
+        },
+        "serves": serves,
+        "claude": {"path": _claude_bin()},
+        "est_to_load_gb": est_to_load_gb,
+        "free_gb": _available_memory_gb(),
+        "total_gb": _total_memory_gb(),
+    }
+
+
+def _print_readiness(r: dict) -> None:
+    """Render the readiness snapshot."""
+    def _ok(b: bool) -> str:
+        return _green("✓") if b else _red("✗")
+
+    print(_bold(_yellow("mlx code — orchestration plan")))
+    print()
+
+    proxy = r["proxy"]
+    proxy_status = (
+        _green(f"✓ alive  ({proxy['alias']} on :{proxy['port']})") if proxy["alive"]
+        else _yellow(f"✗ start needed  (will run {proxy['want_backend']} on :{proxy['want_port']})")
+    )
+    print(f"  {_cyan('proxy')}     {proxy_status}")
+
+    for alias, info in r["serves"].items():
+        label = "serve:" + alias
+        if info["running"]:
+            port = info["port"]
+            ok_msg = f"✓ alive  (port {port})"
+            print(f"  {_cyan(label)}  {_green(ok_msg)}")
+        else:
+            repo = info["preset"].repo if info["preset"] else "?"
+            est = _parse_model_memory_gb(repo) or 0
+            meta = f"({repo}, ~{est:.1f} GB)"
+            print(f"  {_cyan(label)}  {_yellow('✗ start needed')}  {_dim(meta)}")
+
+    cb = r["claude"]["path"]
+    print(f"  {_cyan('claude')}    " + (_green(f"✓ {cb}") if cb else
+          _red("✗ not in PATH") + _dim("  install: npm i -g @anthropic-ai/claude-code")))
+
+    print()
+    print(_bold("Memory"))
+    headroom = r["free_gb"] - r["est_to_load_gb"]
+    line = (f"  to load: ~{r['est_to_load_gb']:.1f} GB  |  free: {r['free_gb']:.1f} GB  "
+            f"|  total: {r['total_gb']:.1f} GB  |  headroom after: ")
+    if headroom < 5:
+        line += _red(f"{headroom:+.1f} GB")
+    elif headroom < 15:
+        line += _yellow(f"{headroom:+.1f} GB")
+    else:
+        line += _green(f"{headroom:+.1f} GB")
+    print(line)
+
+    if r["est_to_load_gb"] == 0 and proxy["alive"] and cb:
+        print()
+        print(_green("  all set — `mlx code` would hand off to claude immediately."))
+
+
+def _cmd_code(argv: list[str]) -> int:
+    """`mlx code` — bring up serves + proxy and launch Claude Code (Part 1: readiness)."""
+    ap = argparse.ArgumentParser(
+        prog="mlx code",
+        description="Orchestrate llama+qwen serves, Claude-format proxy, and launch claude",
+    )
+    ap.add_argument("--dry", action="store_true",
+                    help="Show what would run without spawning anything")
+    ap.add_argument("--status", action="store_true", help="Same as --dry")
+    args, _passthrough = ap.parse_known_args(argv)
+
+    r = _code_readiness()
+    _print_readiness(r)
+
+    if args.dry or args.status:
+        return 0
+
+    # Parts 2 & 3 not implemented yet.
+    print()
+    print(_yellow("[Part 1 only] auto-launch + handoff not yet implemented."))
+    print(_dim("  for now, run the missing pieces manually:"))
+    if not r["proxy"]["alive"]:
+        print(_dim(f"    mlx proxy {r['proxy']['want_backend']} --port {r['proxy']['want_port']}"))
+    for alias, info in r["serves"].items():
+        if not info["running"]:
+            print(_dim(f"    mlx serve {alias}"))
+    if r["claude"]["path"]:
+        print(_dim(f"    ANTHROPIC_BASE_URL=http://localhost:{r['proxy']['want_port']} claude"))
+    return 1
 
 
 def _cmd_query(argv: list[str]) -> int:
@@ -1137,6 +2286,14 @@ def _cmd_query(argv: list[str]) -> int:
 
 
 def _cmd_memory(argv: list[str]) -> int:
+    # Subcommand dispatch: `mlx memory health` / `mlx memory heal` / `mlx memory inspect`.
+    if argv and argv[0] == "health":
+        return _cmd_memory_health(argv[1:])
+    if argv and argv[0] == "heal":
+        return _cmd_memory_heal(argv[1:])
+    if argv and argv[0] == "inspect":
+        return _cmd_memory_inspect(argv[1:])
+
     ap = argparse.ArgumentParser(prog="mlx memory", description="Show memory usage")
     ap.add_argument("--width", type=int, default=50, help="Bar width in characters")
     args = ap.parse_args(argv)
@@ -1218,11 +2375,11 @@ def _cmd_memory(argv: list[str]) -> int:
     print(_bold(_yellow("Memory")) + _dim(f"  (total {_gb(total):.1f} GB)"))
     print(f"  [{bar}]")
     print(
-        f"  {_cyan('■ MLX RSS')}  {_bold(f'{_gb(mlx_rss):5.1f}')} "
-        f" {_yellow('■ Other')}  {_bold(f'{_gb(other_used):5.1f}')} "
-        f" {_magenta('■ Wired')}  {_bold(f'{_gb(wired):5.1f}')} "
-        f" {_blue('■ Comp')}  {_bold(f'{_gb(compressed):5.1f}')} "
-        f" {_dim('■ Free')}  {_bold(f'{_gb(free):5.1f}')} GB"
+        f"  {_cyan('■ MLX RSS')}  {_bold(f'{_gb(mlx_rss):5.1f} GB')}  "
+        f"{_yellow('■ Other')}  {_bold(f'{_gb(other_used):5.1f} GB')}  "
+        f"{_magenta('■ Wired')}  {_bold(f'{_gb(wired):5.1f} GB')}  "
+        f"{_blue('■ Comp')}  {_bold(f'{_gb(compressed):5.1f} GB')}  "
+        f"{_dim('■ Free')}  {_bold(f'{_gb(free):5.1f} GB')}"
     )
     print(_dim("  (MLX Metal GPU buffers live in Wired — not per-process addressable on Apple Silicon)"))
 
@@ -1236,6 +2393,296 @@ def _cmd_memory(argv: list[str]) -> int:
             port = s["port"]
             meta = _dim(f"pid={pid} port={port}")
             print(f"    {_cyan(name.ljust(name_w))}  {_bold(f'{_gb(rss):5.1f} GB')}  {meta}")
+
+    print()
+    print(_dim("  Subcommands:"))
+    print(f"    {_cyan('mlx memory health')}   {_dim('— check pressure, zombies, duplicate loads')}")
+    print(f"    {_cyan('mlx memory heal')}     {_dim('— stop zombies / stuck CLI / duplicate servers')}")
+    print(f"    {_cyan('mlx memory inspect')}  {_dim('— top python processes hiding in Other')}")
+    return 0
+
+
+def _cmd_memory_inspect(argv: list[str]) -> int:
+    """`mlx memory inspect` — break down what's in the "Other" bucket.
+
+    Lists the top python processes by RSS that are NOT already counted as
+    mlx_rss (i.e., not matched by `_find_servers()`), so users can see what's
+    hiding in the "Other" category from `mlx memory`.
+    """
+    ap = argparse.ArgumentParser(
+        prog="mlx memory inspect",
+        description="Top python processes not counted as MLX servers",
+    )
+    ap.add_argument("--top", type=int, default=10, help="Number of processes to show (default 10)")
+    ap.add_argument("--all", action="store_true", help="Include non-python processes too")
+    args = ap.parse_args(argv)
+
+    mlx_pids = {s["pid"] for s in _find_servers()}
+
+    try:
+        raw = subprocess.check_output(
+            ["ps", "-eo", "pid,rss,args"], text=True
+        ).splitlines()[1:]
+    except Exception as e:
+        print(_red(f"ps failed: {e}"), file=sys.stderr)
+        return 1
+
+    rows: list[tuple[int, int, str]] = []
+    for line in raw:
+        parts = line.strip().split(None, 2)
+        if len(parts) != 3:
+            continue
+        try:
+            pid = int(parts[0])
+            rss_kb = int(parts[1])
+        except ValueError:
+            continue
+        cmd = parts[2]
+        if pid in mlx_pids:
+            continue
+        if not args.all:
+            # Filter to python-ish processes (where MLX weights would hide).
+            low = cmd.lower()
+            if ("python" not in low
+                    and "mlx" not in low
+                    and "/venv/" not in low):
+                continue
+        rows.append((pid, rss_kb, cmd))
+
+    rows.sort(key=lambda r: r[1], reverse=True)
+    rows = rows[: max(1, args.top)]
+
+    def _gb(n_bytes: float) -> float:
+        return n_bytes / (1024 ** 3)
+
+    print(_bold(_yellow("Memory inspect")) + _dim(
+        "  (top non-MLX processes — these show up in 'Other')"
+    ))
+    if not rows:
+        print(_dim("  (no matching processes)"))
+        return 0
+
+    total_other = sum(r[1] * 1024 for r in rows)
+    print(_dim(f"  shown: {len(rows)}   combined RSS: {_gb(total_other):.1f} GB"))
+    print()
+    print(f"  {_dim('PID'.rjust(7))}  {_dim('RSS'.rjust(8))}  {_dim('CMD')}")
+    for pid, rss_kb, cmd in rows:
+        rss_bytes = rss_kb * 1024
+        cmd_disp = cmd if len(cmd) <= 100 else cmd[:97] + "..."
+        print(
+            f"  {str(pid).rjust(7)}  "
+            f"{_bold(f'{_gb(rss_bytes):5.1f} GB')}  "
+            f"{cmd_disp}"
+        )
+    print()
+    print(_dim("  Tip: --all to include non-python processes, --top N to change count"))
+    return 0
+
+
+def _swap_used_gb() -> float:
+    """macOS swap used in GB (from sysctl vm.swapusage)."""
+    try:
+        out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True).strip()
+        m = re.search(r"used\s*=\s*([\d.]+)M", out)
+        if m:
+            return float(m.group(1)) / 1024
+    except Exception:
+        pass
+    return 0.0
+
+
+def _memory_pressure() -> str:
+    """Return 'normal' / 'warn' / 'critical' based on free mem + swap."""
+    free = _available_memory_gb()
+    total = _total_memory_gb()
+    if total <= 0:
+        return "unknown"
+    pct_free = free / total
+    swap = _swap_used_gb()
+    if swap > 2.0 or pct_free < 0.08:
+        return "critical"
+    if swap > 0.5 or pct_free < 0.18:
+        return "warn"
+    return "normal"
+
+
+def _audit_servers() -> list[dict]:
+    """For each running MLX server, probe /health; flag zombies.
+
+    Returns list of {pid, port, model, alias, healthy, rss_gb}.
+    """
+    out = []
+    servers = _find_servers()
+    # Group by (model, port) to detect duplicates downstream.
+    for s in servers:
+        port_s = s["port"]
+        try:
+            port = int(port_s)
+        except (TypeError, ValueError):
+            port = None
+        alias = _shortname_for(s["model"])
+        healthy = False
+        if port is not None:
+            healthy = _server_health("127.0.0.1", port) is not None
+        out.append({
+            "pid": s["pid"],
+            "port": port,
+            "port_str": port_s,
+            "model": s["model"],
+            "alias": alias,
+            "healthy": healthy,
+            "rss_gb": _rss_gb(s["pid"]),
+        })
+    return out
+
+
+def _cmd_memory_health(argv: list[str]) -> int:
+    """`mlx memory health` — one-shot assessment of memory state."""
+    ap = argparse.ArgumentParser(prog="mlx memory health", description="Memory health check")
+    ap.parse_args(argv)
+
+    total = _total_memory_gb()
+    free = _available_memory_gb()
+    swap = _swap_used_gb()
+    pressure = _memory_pressure()
+    audit = _audit_servers()
+
+    issues: list[str] = []
+    zombies = [a for a in audit if not a["healthy"]]
+    for z in zombies:
+        issues.append(
+            f"zombie server: pid {z['pid']} ({z['alias']}) on port {z['port_str']} "
+            f"not responding to /health"
+        )
+    # Duplicate model loads
+    alias_count: dict[str, int] = {}
+    for a in audit:
+        alias_count[a["alias"]] = alias_count.get(a["alias"], 0) + 1
+    for alias, n in alias_count.items():
+        if n > 1:
+            issues.append(f"{alias} loaded {n}x — redundant memory usage")
+    if swap > 0.5:
+        issues.append(f"swap in use: {swap:.1f} GB — system under memory pressure")
+
+    tag = {
+        "normal":   _green("healthy"),
+        "warn":     _yellow("tight"),
+        "critical": _red("critical"),
+        "unknown":  _dim("unknown"),
+    }[pressure]
+    print(_bold(_yellow("mlx memory health:")) + " " + tag)
+    print(f"  free:   {_bold(f'{free:.1f}')} GB of {total:.1f} GB "
+          + _dim(f"({100 * free / total:.0f}% free)" if total > 0 else ""))
+    if swap > 0:
+        print(f"  swap:   {_bold(f'{swap:.1f}')} GB used")
+    mlx_total_rss = sum(a["rss_gb"] for a in audit)
+    if audit:
+        print(f"  mlx:    {_bold(f'{mlx_total_rss:.1f}')} GB across {len(audit)} server(s)")
+        for a in audit:
+            status = _green("ok") if a["healthy"] else _red("DEAD")
+            rss = a["rss_gb"]
+            print(f"    {status}  {_cyan(a['alias'].ljust(12))} "
+                  f"{_dim('pid=' + str(a['pid']).ljust(6))} "
+                  f"{_dim('port=' + str(a['port_str']).ljust(5))} "
+                  f"{_bold(f'{rss:5.1f} GB')}")
+    else:
+        print(_dim("  mlx:    no servers running"))
+    if issues:
+        print()
+        print(_yellow("issues:"))
+        for msg in issues:
+            print(f"  {_red('!')} {msg}")
+        print()
+        print(_dim("  try:  mlx memory heal"))
+    # Exit code mirrors pressure for scripting.
+    return 0 if pressure == "normal" and not issues else 1
+
+
+def _cmd_memory_heal(argv: list[str]) -> int:
+    """`mlx memory heal` — stop unhealthy/duplicate MLX servers."""
+    ap = argparse.ArgumentParser(prog="mlx memory heal",
+                                 description="Stop zombie or duplicate MLX servers to free memory")
+    ap.add_argument("--all", action="store_true",
+                    help="also stop healthy servers (aggressive; frees all MLX memory)")
+    ap.add_argument("-9", "--kill", action="store_true", help="SIGKILL instead of SIGTERM")
+    ap.add_argument("--dry", action="store_true", help="show what would be stopped without acting")
+    args = ap.parse_args(argv)
+
+    audit = _audit_servers()
+    if not audit:
+        print(_dim("no mlx servers running — nothing to heal."))
+        return 0
+
+    # Classify what to stop.
+    to_stop: list[tuple[dict, str]] = []  # (record, reason)
+    if args.all:
+        for a in audit:
+            to_stop.append((a, "--all"))
+    else:
+        # Stuck CLI wrappers (no --port → not a real server, just a foreground
+        # `mlx serve` frozen in its wait loop). These happen when a prior launch
+        # timed out and the CLI was orphaned. Always safe to kill.
+        for a in audit:
+            if a["port"] is None:
+                to_stop.append((a, "stuck CLI (no listening port)"))
+        # Zombies — processes with a port but not answering /health.
+        for a in audit:
+            if a["port"] is not None and not a["healthy"]:
+                to_stop.append((a, "zombie (no /health response)"))
+        # Duplicate aliases — keep the lowest pid, stop the rest.
+        by_alias: dict[str, list[dict]] = {}
+        for a in audit:
+            if a["port"] is not None and a["healthy"]:
+                by_alias.setdefault(a["alias"], []).append(a)
+        for alias, group in by_alias.items():
+            if len(group) > 1:
+                group_sorted = sorted(group, key=lambda x: x["pid"])
+                keeper = group_sorted[0]
+                for dup in group_sorted[1:]:
+                    to_stop.append((dup, f"duplicate of pid {keeper['pid']}"))
+
+    free_before = _available_memory_gb()
+
+    if not to_stop:
+        print(_green("already healthy — nothing to stop."))
+        print(_dim(f"  free: {free_before:.1f} GB"))
+        return 0
+
+    print(_bold(_yellow("heal plan:")))
+    for rec, reason in to_stop:
+        pid = rec["pid"]
+        port = rec["port_str"]
+        rss = rec["rss_gb"]
+        meta = f"pid={pid} port={port}"
+        paren = f"({reason})"
+        print(f"  {_red('stop')}  {_cyan(rec['alias'].ljust(12))} "
+              f"{_dim(meta)}  "
+              f"{_bold(f'{rss:.1f} GB')}  "
+              f"{_dim(paren)}")
+    if args.dry:
+        print(_dim("  (--dry: no action taken)"))
+        return 0
+
+    sig = signal.SIGKILL if args.kill else signal.SIGTERM
+    stopped = 0
+    for rec, _reason in to_stop:
+        try:
+            os.kill(rec["pid"], sig)
+            stopped += 1
+        except ProcessLookupError:
+            print(_dim(f"  pid {rec['pid']} already gone"))
+        except PermissionError:
+            print(_red(f"  pid {rec['pid']}: permission denied"), file=sys.stderr)
+
+    # Give the OS a moment to reclaim, then report delta.
+    import time as _time
+    _time.sleep(1.0)
+    free_after = _available_memory_gb()
+    freed = free_after - free_before
+    print()
+    print(_green(f"stopped {stopped} server(s)"))
+    print(f"  free: {free_before:.1f} → {_bold(f'{free_after:.1f}')} GB "
+          + (_green(f"(+{freed:.1f})") if freed > 0 else _dim(f"({freed:+.1f})")))
     return 0
 
 
@@ -1623,6 +3070,152 @@ def _cmd_model(argv: list[str]) -> int:
     return 2
 
 
+def _cmd_context(argv: list[str]) -> int:
+    """`mlx context` — manage reusable context blocks injected as system messages."""
+    from mlx_mtp import context as _ctx
+    _ctx.ensure_dir()
+
+    if not argv or argv[0] in ("-h", "--help"):
+        return _context_overview()
+
+    sub = argv[0]
+    rest = argv[1:]
+
+    if sub == "list":
+        return _context_list()
+    if sub == "show":
+        return _context_show(rest)
+    if sub == "add":
+        return _context_add(rest)
+    if sub == "edit":
+        return _context_add(rest)  # alias — opens existing if present, else creates
+    if sub == "remove" or sub == "delete":
+        return _context_remove(rest)
+    if sub == "default":
+        return _context_default(rest)
+    if sub == "inject":
+        return _context_inject(rest)
+
+    print(_red(f"unknown: mlx context {sub}"), file=sys.stderr)
+    return 2
+
+
+def _context_overview() -> int:
+    from mlx_mtp import context as _ctx
+    contexts = _ctx.list_contexts()
+    default = _ctx.get_default()
+    print(_bold(_yellow("mlx context")) + " — reusable context blocks for chat/develop")
+    print()
+    print(f"  {_cyan('dir')}      {_ctx.CONTEXT_DIR}")
+    print(f"  {_cyan('count')}    {len(contexts)}")
+    print(f"  {_cyan('default')}  {default or _dim('(none set)')}")
+    print()
+    print(_bold("Subcommands"))
+    print(f"  {_cyan('mlx context list')}              List all context blocks")
+    print(f"  {_cyan('mlx context show [NAME]')}       Print one (or the default) to stdout")
+    print(f"  {_cyan('mlx context add NAME')}          Create + open in $EDITOR")
+    print(f"  {_cyan('mlx context edit NAME')}         Open existing in $EDITOR (alias for add)")
+    print(f"  {_cyan('mlx context remove NAME')}       Delete a context")
+    print(f"  {_cyan('mlx context default [NAME]')}    Get/set/clear default (auto-injected into chat)")
+    print(f"  {_cyan('mlx context inject NAME')}       Print to stdout (pipe into --context)")
+    return 0
+
+
+def _context_list() -> int:
+    from mlx_mtp import context as _ctx
+    contexts = _ctx.list_contexts()
+    default = _ctx.get_default()
+    if not contexts:
+        print(_dim("no contexts yet — try:  mlx context add my-context"))
+        return 0
+    name_w = max(len(p.stem) for p in contexts)
+    for p in contexts:
+        title = _ctx.first_line_title(p)
+        size = p.stat().st_size
+        marker = _green("★") if default == p.stem else " "
+        print(f"  {marker} {_cyan(p.stem.ljust(name_w))}  {_dim(f'{size:5d}B')}  {_dim(title)}")
+    if default:
+        print(_dim(f"  ★ = default (auto-injected into chat sessions)"))
+    return 0
+
+
+def _context_show(argv: list[str]) -> int:
+    from mlx_mtp import context as _ctx
+    name = argv[0] if argv else _ctx.get_default()
+    if not name:
+        print(_red("no name given and no default set"), file=sys.stderr)
+        return 1
+    body = _ctx.read_context(name)
+    if body is None:
+        print(_red(f"no such context: {name!r}"), file=sys.stderr)
+        return 1
+    print(body, end="" if body.endswith("\n") else "\n")
+    return 0
+
+
+def _context_add(argv: list[str]) -> int:
+    from mlx_mtp import context as _ctx
+    if not argv:
+        print(_red("usage: mlx context add NAME"), file=sys.stderr)
+        return 2
+    name = argv[0]
+    p = _ctx.context_path(name)
+    if not p.exists():
+        _ctx.write_template(p, name)
+        print(_dim(f"  created {p}"))
+    rc = _ctx.open_in_editor(p)
+    if rc != 0:
+        print(_yellow(f"  $EDITOR exited with code {rc}"), file=sys.stderr)
+    if p.stat().st_size == 0:
+        p.unlink(missing_ok=True)
+        print(_dim("  empty — discarded"))
+        return 1
+    print(_green(f"  saved: {p.stem}"))
+    return 0
+
+
+def _context_remove(argv: list[str]) -> int:
+    from mlx_mtp import context as _ctx
+    if not argv:
+        print(_red("usage: mlx context remove NAME"), file=sys.stderr)
+        return 2
+    name = argv[0]
+    p = _ctx.context_path(name)
+    if not p.exists():
+        print(_red(f"no such context: {name!r}"), file=sys.stderr)
+        return 1
+    p.unlink()
+    if _ctx.get_default() == p.stem:
+        _ctx.set_default(None)
+        print(_dim("  (cleared as default)"))
+    print(_green(f"  removed {p.stem}"))
+    return 0
+
+
+def _context_default(argv: list[str]) -> int:
+    from mlx_mtp import context as _ctx
+    if not argv:
+        cur = _ctx.get_default()
+        print(cur if cur else _dim("(none)"))
+        return 0
+    name = argv[0]
+    if name in ("none", "clear", "off", "-"):
+        _ctx.set_default(None)
+        print(_dim("default cleared"))
+        return 0
+    if not _ctx.context_path(name).exists():
+        print(_red(f"no such context: {name!r}"), file=sys.stderr)
+        return 1
+    _ctx.set_default(name)
+    print(_green(f"default set to {name}"))
+    return 0
+
+
+def _context_inject(argv: list[str]) -> int:
+    """Print a context to stdout — composable with shells / `--context` flag."""
+    return _context_show(argv)
+
+
 def _cmd_tool(argv: list[str]) -> int:
     from mlx_mtp.fn_tools import (
         USER_TOOL_DIR, all_tools, by_name, call_tool,
@@ -1788,6 +3381,9 @@ def _cmd_tool(argv: list[str]) -> int:
 
 _COMMANDS = {
     "serve": _cmd_serve,
+    "proxy": _cmd_proxy,
+    "develop": _cmd_develop,
+    "code": _cmd_code,
     "generate": _cmd_gen,
     "chat": _cmd_chat,
     "query": _cmd_query,
@@ -1796,6 +3392,7 @@ _COMMANDS = {
     "status": _cmd_ps,
     "servers": _cmd_ps,  # alias for status (list all)
     "server": _cmd_server,  # detail for one server
+    "log": _cmd_log,
     "stop": _cmd_stop,
     "memory": _cmd_memory,
     "optimizations": _cmd_opts,
@@ -1803,23 +3400,29 @@ _COMMANDS = {
     "tools": _cmd_tools,
     "tool": _cmd_tool,  # singular form: add/edit/inspect/remove/run/schema
     "model": _cmd_model,  # manage persistent default
+    "context": _cmd_context,  # manage reusable context blocks
 }
 
 
 _SUBCOMMAND_GROUPS = [
     ("Run", [
         ("serve",         "Run MTP-enhanced OpenAI-compatible server (or --repl)"),
+        ("proxy",         "Claude /v1/messages reverse-proxy onto a running mlx serve"),
+        ("code",          "Orchestrate serves+proxy and launch Claude Code"),
         ("generate",      "One-shot generation with MTP speculative decoding"),
     ]),
     ("Manage", [
         ("status",        "List running MLX servers (alias: servers)"),
         ("server",        "Show detail for one server: uptime, config, health (mlx server <alias>)"),
+        ("log",           "Show a server's log (mlx log [alias] [-f])"),
         ("stop",          "Stop a running MLX server (by PID, port, or --all)"),
         ("models",        "List locally cached models (HuggingFace cache)"),
         ("model",         "Manage the persistent default model (get/set/clear)"),
-        ("memory",        "Show memory usage: MLX servers vs other vs free"),
+        ("context",       "Manage context blocks injected into chat (mlx context list|add|default)"),
+        ("memory",        "Show memory usage (mlx memory health | heal for checks & cleanup)"),
     ]),
     ("Develop", [
+        ("develop",       "Self-development suite (mlx develop [chat|toolkit|<prompt>])"),
         ("benchmark",     "Benchmark harnesses (v5 / v7 / profile / adaptive)"),
         ("extract",       "Extract MTP head weights from a Qwen3.5-27B HF checkpoint"),
         ("optimizations", "List custom optimizations with descriptions and use cases"),
