@@ -630,8 +630,8 @@ def _cmd_proxy(argv: list[str]) -> int:
                     print(f"  {_cyan('•')} {_dim(f'[{elapsed:5.1f}s]')} {_green(label)}")
             if _server_health("127.0.0.1", args.port) is not None:
                 elapsed = _time.time() - t0
-                print(_green(f"[mlx proxy] {preset.alias} ready")
-                      + _dim(f"  (port {args.port}, pid {proc.pid}, {elapsed:.1f}s)"))
+                print(_green(f"[mlx proxy] ready")
+                      + _dim(f"  (→ {backend_alias}, port {args.port}, pid {proc.pid}, {elapsed:.1f}s)"))
                 print(_dim(f"       log:  {_PROXY_LOG}"))
                 print(_dim(f"       use:  export ANTHROPIC_BASE_URL=http://localhost:{args.port}"))
                 print(_dim(f"       stop: mlx proxy stop"))
@@ -756,6 +756,18 @@ def _cmd_gen(argv: list[str]) -> int:
     print(text)
     return 0
 
+
+_CHAT_DEFAULT_SYSTEM = (
+    "You are a helpful, knowledgeable AI assistant running locally via mlx. "
+    "Be concise and direct for quick questions; go deep when the question warrants it. "
+    "You have no browsing ability and no knowledge past your training cutoff."
+)
+
+_CHAT_TOOLS_ADDENDUM = (
+    "\n\nYou have access to filesystem tools: ls, find, grep, read, write. "
+    "Use them only when they would genuinely help — you do not need to call a tool on "
+    "every message. For simple questions or conversation, just reply directly."
+)
 
 _SERVER_PATTERN = re.compile(
     # Match any of:
@@ -1552,33 +1564,46 @@ def _resolve_server(alias_or_port: str | None, *, kind: str = "serve") -> tuple[
     """Find a running server. Returns (host, port) or None.
 
     `kind` filters by server type: "serve" (default) for /v1/chat/completions
-    endpoints, "proxy" for the Claude /v1/messages proxy. The proxy used to
-    leak into chat resolution and break `mlx chat` when both were running.
+    endpoints, "proxy" for the Claude /v1/messages proxy.
+
+    Each candidate is health-probed before return — a stale ps entry for a
+    dead server (e.g. an old socat forwarder sitting on the port) will NOT
+    be returned. This prevents the proxy from being pointed at a black hole.
     """
     all_servers = _find_servers()
-    # Filter to the requested kind. Older entries without `kind` default to "serve".
     servers = [s for s in all_servers if s.get("kind", "serve") == kind]
     if not servers:
         return None
+
+    def _healthy(port_str) -> tuple[str, int] | None:
+        try:
+            port = int(port_str)
+        except (TypeError, ValueError):
+            return None
+        if _server_health("127.0.0.1", port) is None:
+            return None
+        return ("127.0.0.1", port)
+
     if alias_or_port and alias_or_port.isdigit():
         for s in servers:
             if s["port"] == alias_or_port:
-                return ("127.0.0.1", int(alias_or_port))
+                return _healthy(alias_or_port)
         return None
+
     if alias_or_port:
+        # Collect all candidates, then return the first that's actually healthy.
         for s in servers:
             if _shortname_for(s["model"]) == alias_or_port:
-                try:
-                    return ("127.0.0.1", int(s["port"]))
-                except ValueError:
-                    continue
+                t = _healthy(s["port"])
+                if t is not None:
+                    return t
         return None
-    # No hint — pick the first server with a valid integer port
+
+    # No hint — first healthy server
     for s in servers:
-        try:
-            return ("127.0.0.1", int(s["port"]))
-        except (ValueError, TypeError):
-            continue
+        t = _healthy(s["port"])
+        if t is not None:
+            return t
     return None
 
 
@@ -1605,7 +1630,7 @@ def _cmd_chat(argv: list[str]) -> int:
     ap.add_argument("--system", help="System message (overrides --context)")
     ap.add_argument("--max-tokens", type=int, default=1024)
     ap.add_argument("--mtp", action="store_true", help="Use /v1/mtp/chat/completions endpoint")
-    ap.add_argument("--no-tools", action="store_true", help="Do not send the tools list to the model")
+    ap.add_argument("--tools", action="store_true", help="Send built-in tools to the model (opt-in; off by default)")
     args = ap.parse_args(argv)
 
     target = _resolve_server(args.alias)
@@ -1655,6 +1680,15 @@ def _cmd_chat(argv: list[str]) -> int:
             args_context_label = None
     else:
         args_context_label = args.context
+
+    # Fall back to built-in identity prompt so the model isn't completely context-free.
+    if not system:
+        system = _CHAT_DEFAULT_SYSTEM
+        args_context_label = "built-in"
+
+    # When tools are being sent, tell the model they're optional.
+    if args.tools:
+        system = system + _CHAT_TOOLS_ADDENDUM
 
     if system:
         messages.append({"role": "system", "content": system})
@@ -1712,7 +1746,7 @@ def _cmd_chat(argv: list[str]) -> int:
         # Auto-recover: on connection-reset or transient error, retry once after a brief wait.
         # On timeout, re-probe the server and retry if still alive.
         from mlx_mtp.fn_tools import openai_specs as _tool_specs
-        tools_payload = None if args.no_tools else _tool_specs()
+        tools_payload = _tool_specs() if args.tools else None
         for attempt in (1, 2):
             with _Spinner(_dim(f"{model_name} is thinking")) as _sp:
                 try:
@@ -2191,16 +2225,126 @@ def _print_readiness(r: dict) -> None:
         print(_green("  all set — `mlx code` would hand off to claude immediately."))
 
 
+def _code_stop(argv: list[str]) -> int:
+    """`mlx code stop [--all]` — tear down the orchestration."""
+    ap = argparse.ArgumentParser(prog="mlx code stop",
+                                 description="Stop the Claude proxy (and optionally the serves)")
+    ap.add_argument("--all", action="store_true",
+                    help="also stop llama and qwen serves (frees model memory)")
+    args = ap.parse_args(argv)
+
+    free_before = _available_memory_gb()
+    proxy_rc = _proxy_action("stop")
+
+    serve_count = 0
+    if args.all:
+        for alias in CODE_SERVES:
+            target = _resolve_server(alias, kind="serve")
+            if target is None:
+                continue
+            for s in _find_servers():
+                if (s.get("kind") == "serve"
+                        and str(s["port"]) == str(target[1])):
+                    try:
+                        os.kill(s["pid"], signal.SIGTERM)
+                        print(_green(f"stopped serve:{alias}")
+                              + _dim(f"  (pid {s['pid']}, port {s['port']})"))
+                        serve_count += 1
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        print(_red(f"  pid {s['pid']}: permission denied"), file=sys.stderr)
+                    break
+
+    import time as _time
+    _time.sleep(1.0)
+    free_after = _available_memory_gb()
+    delta = free_after - free_before
+    print(_dim(f"  free: {free_before:.1f} → ") + _bold(f"{free_after:.1f}") + _dim(" GB ")
+          + (_green(f"(+{delta:.1f})") if delta > 0 else _dim(f"({delta:+.1f})")))
+    if not args.all:
+        print(_dim("  (serves still loaded — use `mlx code stop --all` to free model memory)"))
+    return 0 if proxy_rc == 0 else 1
+
+
+def _ensure_serve(alias: str) -> tuple[str, int] | None:
+    """Return (host, port) for an alias's serve; autostart if needed."""
+    target = _resolve_server(alias, kind="serve")
+    if target:
+        return target
+    if not _autostart_server(alias):
+        return None
+    return _resolve_server(alias, kind="serve")
+
+
+def _ensure_proxy_backed_by(alias: str, port: int) -> bool:
+    """Ensure a proxy is running on `port` backed by `alias`'s serve.
+
+    Restarts the proxy if it's pointing at the wrong backend.
+    """
+    info = _read_proxy_pidfile()
+    if info:
+        try:
+            os.kill(info["pid"], 0)
+            alive = True
+        except OSError:
+            alive = False
+        # Verify backend by querying the proxy's root endpoint.
+        backend_ok = False
+        if alive and info.get("port"):
+            from urllib import request as _req
+            import json as _json
+            try:
+                with _req.urlopen(f"http://127.0.0.1:{info['port']}/", timeout=2) as r:
+                    body = _json.loads(r.read().decode())
+                    target = _resolve_server(alias, kind="serve")
+                    want = f"http://{target[0]}:{target[1]}" if target else None
+                    backend_ok = want and body.get("backend") == want
+            except Exception:
+                backend_ok = False
+        if alive and backend_ok and info.get("port") == port:
+            return True
+        if alive:
+            print(_dim(f"  proxy backed by wrong target — restarting..."))
+            _proxy_action("stop")
+            import time as _time
+            _time.sleep(0.5)
+
+    target = _resolve_server(alias, kind="serve")
+    if not target:
+        return False
+    rc = _cmd_proxy([alias, "--port", str(port)])
+    return rc == 0
+
+
 def _cmd_code(argv: list[str]) -> int:
-    """`mlx code` — bring up serves + proxy and launch Claude Code (Part 1: readiness)."""
+    """`mlx code` — bring up serves + proxy and launch Claude Code."""
+    # Subcommand: `mlx code stop` tears the orchestration back down.
+    if argv and argv[0] == "stop":
+        return _code_stop(argv[1:])
+
     ap = argparse.ArgumentParser(
         prog="mlx code",
-        description="Orchestrate llama+qwen serves, Claude-format proxy, and launch claude",
+        description="Orchestrate llama+qwen serves, Claude reverse-proxy, and launch claude",
+        epilog=(
+            "Pass-through args after `--` go to claude:\n"
+            "  mlx code -- --resume\n"
+            "  mlx code -- 'fix the bug in src/foo.py'\n\n"
+            "Tear down:\n"
+            "  mlx code stop          # stop proxy only (keeps serves loaded)\n"
+            "  mlx code stop --all    # stop proxy AND llama/qwen serves\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--dry", action="store_true",
-                    help="Show what would run without spawning anything")
+                    help="Show readiness plan without spawning anything")
     ap.add_argument("--status", action="store_true", help="Same as --dry")
-    args, _passthrough = ap.parse_known_args(argv)
+    ap.add_argument("--no-claude", action="store_true",
+                    help="Bring up serves+proxy but do NOT exec claude (just print env)")
+    args, passthrough = ap.parse_known_args(argv)
+    # Strip leading `--` separator if present.
+    if passthrough and passthrough[0] == "--":
+        passthrough = passthrough[1:]
 
     r = _code_readiness()
     _print_readiness(r)
@@ -2208,18 +2352,47 @@ def _cmd_code(argv: list[str]) -> int:
     if args.dry or args.status:
         return 0
 
-    # Parts 2 & 3 not implemented yet.
     print()
-    print(_yellow("[Part 1 only] auto-launch + handoff not yet implemented."))
-    print(_dim("  for now, run the missing pieces manually:"))
-    if not r["proxy"]["alive"]:
-        print(_dim(f"    mlx proxy {r['proxy']['want_backend']} --port {r['proxy']['want_port']}"))
-    for alias, info in r["serves"].items():
-        if not info["running"]:
-            print(_dim(f"    mlx serve {alias}"))
-    if r["claude"]["path"]:
-        print(_dim(f"    ANTHROPIC_BASE_URL=http://localhost:{r['proxy']['want_port']} claude"))
-    return 1
+    # ─── Part 2: bring up missing pieces ─────────────────────────────────
+    for alias in CODE_SERVES:
+        info = r["serves"][alias]
+        if info["running"]:
+            continue
+        print(_yellow(f"[mlx code] starting serve:{alias}..."))
+        if _ensure_serve(alias) is None:
+            print(_red(f"  failed to start serve:{alias}"), file=sys.stderr)
+            return 1
+
+    print(_yellow(f"[mlx code] ensuring proxy → {CODE_PROXY_BACKEND} on :{CODE_PROXY_PORT}..."))
+    if not _ensure_proxy_backed_by(CODE_PROXY_BACKEND, CODE_PROXY_PORT):
+        print(_red("  proxy setup failed"), file=sys.stderr)
+        return 1
+
+    # ─── Part 3: hand off to claude ──────────────────────────────────────
+    claude = _claude_bin()
+    if not claude:
+        print(_red("claude CLI not in PATH"), file=sys.stderr)
+        print(_dim("  install: npm i -g @anthropic-ai/claude-code"), file=sys.stderr)
+        return 1
+
+    base_url = f"http://127.0.0.1:{CODE_PROXY_PORT}"
+    env = {
+        **os.environ,
+        "ANTHROPIC_BASE_URL": base_url,
+        # Claude Code requires SOMETHING here. Proxy ignores the value.
+        "ANTHROPIC_AUTH_TOKEN": os.environ.get("ANTHROPIC_AUTH_TOKEN", "mlx-local"),
+    }
+
+    if args.no_claude:
+        print(_green(f"[mlx code] ready"))
+        print(_dim(f"  ANTHROPIC_BASE_URL={base_url}"))
+        print(_dim(f"  claude  {' '.join(passthrough)}"))
+        return 0
+
+    print(_green(f"[mlx code] handing off to claude") + _dim(f"  (proxy → {CODE_PROXY_BACKEND}, {base_url})"))
+    print()
+    os.execvpe(claude, [claude] + passthrough, env)
+    return 0  # unreached
 
 
 def _cmd_query(argv: list[str]) -> int:
@@ -2230,7 +2403,7 @@ def _cmd_query(argv: list[str]) -> int:
     ap.add_argument("--max-tokens", type=int, default=1024)
     ap.add_argument("--mtp", action="store_true", help="Use /v1/mtp/chat/completions endpoint")
     ap.add_argument("--json", action="store_true", help="Emit raw JSON response")
-    ap.add_argument("--no-tools", action="store_true", help="Do not send the tools list to the model")
+    ap.add_argument("--tools", action="store_true", help="Send built-in tools to the model (opt-in; off by default)")
     args = ap.parse_args(argv)
 
     target = _resolve_server(args.alias)
@@ -2258,7 +2431,7 @@ def _cmd_query(argv: list[str]) -> int:
     last_err = None
     model_label = _shortname_for(next((s["model"] for s in _find_servers() if str(s["port"]) == str(port)), "")) or "mlx"
     from mlx_mtp.fn_tools import openai_specs as _tool_specs
-    tools_payload = None if args.no_tools else _tool_specs()
+    tools_payload = _tool_specs() if args.tools else None
     for attempt in (1, 2):
         with _Spinner(_dim(f"{model_label} is thinking")):
             try:

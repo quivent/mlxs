@@ -54,7 +54,8 @@ class SystemContent(BaseModel):
 
 
 class ThinkingConfig(BaseModel):
-    type: Literal["enabled", "disabled"]
+    # Claude sends at least "enabled", "disabled", "adaptive" — accept anything.
+    type: str
     budget_tokens: Optional[int] = None
 
 
@@ -131,6 +132,20 @@ def _extract_system(system) -> Optional[str]:
     return None
 
 
+def _resolve_thinking(req_thinking: Optional["ThinkingConfig"]) -> bool:
+    """Thinking is OFF by default on every model, period.
+
+    Llama doesn't have a thinking template; qwen3 emits `<think>...</think>`
+    blocks that Claude Code renders as prose and confuse the output. Net loss.
+
+    Opt in with `MLX_PROXY_THINKING=on` if you really want it, OR send
+    `thinking.type=enabled` explicitly in the request.
+    """
+    if os.environ.get("MLX_PROXY_THINKING", "").lower() == "on":
+        return True
+    return bool(req_thinking and (req_thinking.type or "").lower() == "enabled")
+
+
 def _to_openai_payload(req: MessagesRequest) -> dict:
     """Convert a Claude Messages request to OpenAI chat-completions format."""
     msgs: list[dict] = []
@@ -144,9 +159,8 @@ def _to_openai_payload(req: MessagesRequest) -> dict:
         "messages": msgs,
         "max_tokens": req.max_tokens,
         "stream": bool(req.stream),
-        # Suppress qwen3 <think> blocks unless caller explicitly enabled thinking.
         "chat_template_args": {
-            "enable_thinking": bool(req.thinking and req.thinking.type == "enabled"),
+            "enable_thinking": _resolve_thinking(req.thinking),
         },
     }
     if req.temperature is not None:
@@ -205,6 +219,22 @@ async def root():
 @app.post("/v1/messages")
 async def create_message(request: MessagesRequest):
     payload = _to_openai_payload(request)
+    if os.environ.get("MLX_PROXY_DEBUG"):
+        # Dump what came in vs what we forward, so we can compare to a clean baseline.
+        sys_text = _extract_system(request.system) or ""
+        n_msgs = len(request.messages)
+        n_tools = len(request.tools or [])
+        first_user = next((_extract_text(m.content)[:80] for m in request.messages
+                           if m.role == "user"), "")
+        sys_chars = len(sys_text)
+        print(f"[mlx-proxy DEBUG] req: msgs={n_msgs} tools={n_tools} sys_chars={sys_chars} "
+              f"first_user={first_user!r} thinking={request.thinking and request.thinking.type}",
+              flush=True)
+        print(f"[mlx-proxy DEBUG] fwd: msgs={len(payload['messages'])} "
+              f"max_tokens={payload['max_tokens']} stream={payload['stream']} "
+              f"chat_args={payload.get('chat_template_args')} "
+              f"temp={payload.get('temperature')} top_p={payload.get('top_p')}",
+              flush=True)
     backend = _state["backend_url"]
     client: httpx.AsyncClient = _state["client"]
 
