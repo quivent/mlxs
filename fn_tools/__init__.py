@@ -4,14 +4,18 @@ Each tool has a JSONSchema spec (OpenAI tools format) and a Python handler.
 Tools are exposed to the model via the `tools` field on chat completions;
 responses containing `tool_calls` can be dispatched through `call_tool()`.
 
-User tools are loaded from ~/.mlx/tools/*.py — see `mlx tool schema` for
-the file format.
+Tool search order:
+  1. Built-in tools (ls, find, grep, read, write) — defined in this file
+  2. Repo contrib tools      — fn_tools/contrib/*.py          (committed, ships with repo)
+  3. Bundled mind tools      — <pkg>/mind/tools/*.py           (from `mlx mind package`)
+  4. User home tools         — ~/.mlx/mind/tools/*.py          (personal additions/overrides)
+
+Later entries override earlier ones by name.
 """
 
 from __future__ import annotations
 
 import importlib.util
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -19,7 +23,9 @@ from typing import Any, Callable
 from .fs import tool_find, tool_grep, tool_ls, tool_read, tool_write
 
 
-USER_TOOL_DIR = Path(os.path.expanduser("~/.mlx/tools"))
+CONTRIB_TOOL_DIR      = Path(__file__).parent / "contrib"
+BUNDLED_MIND_TOOL_DIR = Path(__file__).parent.parent / "mind" / "tools"
+USER_TOOL_DIR         = Path.home() / ".mlx" / "mind" / "tools"
 
 
 @dataclass(frozen=True)
@@ -115,25 +121,32 @@ _TOOLS: list[Tool] = [
 ]
 
 
-def _load_user_tools() -> list[Tool]:
-    """Load user-defined tools from ~/.mlx/tools/*.py. Each file must define a
-    module-level `TOOL = Tool(...)` using the same Tool dataclass."""
-    if not USER_TOOL_DIR.exists():
-        return []
-    out: list[Tool] = []
-    for f in sorted(USER_TOOL_DIR.glob("*.py")):
+def _load_tools_from(directory: Path, prefix: str) -> dict[str, Tool]:
+    """Load Tool objects from all non-underscore .py files in directory."""
+    result: dict[str, Tool] = {}
+    if not directory.exists():
+        return result
+    for f in sorted(directory.glob("*.py")):
         if f.name.startswith("_"):
             continue
         try:
-            spec = importlib.util.spec_from_file_location(f"mlx_user_tool_{f.stem}", f)
+            spec = importlib.util.spec_from_file_location(f"{prefix}_{f.stem}", f)
             mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
             spec.loader.exec_module(mod)  # type: ignore[union-attr]
             t = getattr(mod, "TOOL", None)
             if isinstance(t, Tool):
-                out.append(t)
+                result[t.name] = t
         except Exception as e:
             print(f"[fn_tools] skip {f.name}: {e}")
-    return out
+    return result
+
+
+def _load_user_tools() -> list[Tool]:
+    """Load tools in precedence order: contrib → bundled-mind → user (later wins)."""
+    contrib = _load_tools_from(CONTRIB_TOOL_DIR, "mlx_contrib_tool")
+    bundled = _load_tools_from(BUNDLED_MIND_TOOL_DIR, "mlx_bundled_tool")
+    user    = _load_tools_from(USER_TOOL_DIR, "mlx_user_tool")
+    return list({**contrib, **bundled, **user}.values())
 
 
 def all_tools() -> list[Tool]:

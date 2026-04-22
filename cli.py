@@ -57,7 +57,7 @@ _SERVE_MLX_DEFAULTS = [
     ("--num-draft-tokens 3",     "Tokens drafted per step by --spec-decode"),
     ("--cache 50",               "Max KV prompt cache entries (alias for --prompt-cache-limit)"),
     ("--max-output 512",         "Max output tokens per request (alias for --max-tokens)"),
-    ("--max-input model",        "Max input tokens (not a CLI flag — set by model context length)"),
+    ("--max-context N",          "Context window / KV cache size in tokens (alias: --ctx; maps to --max-kv-size)"),
     ("--temp 0.0",               "Sampling temperature (greedy by default)"),
     ("--top-p 1.0",              "Top-p nucleus sampling"),
     ("--top-k 0",                "Top-k sampling (0 = disabled)"),
@@ -229,20 +229,14 @@ def _cmd_serve(argv: list[str]) -> int:
 
     # Friendly-flag translations → native mlx_lm flags
     _FRIENDLY = {
-        "--spec-decode":  "--draft-model",
-        "--draft":        "--draft-model",
-        "--cache":        "--prompt-cache-limit",
-        "--max-output":   "--max-tokens",
+        "--spec-decode":   "--draft-model",
+        "--draft":         "--draft-model",
+        "--cache":         "--prompt-cache-limit",
+        "--max-output":    "--max-tokens",
+        "--max-context":   "--max-kv-size",
+        "--ctx":           "--max-kv-size",
     }
     argv = [_FRIENDLY.get(a, a) for a in argv]
-
-    # Warn on --max-input (no direct equivalent; context length is model-bound)
-    if "--max-input" in argv:
-        i = argv.index("--max-input")
-        val = argv[i + 1] if i + 1 < len(argv) else "?"
-        print(f"warning: --max-input is not a server flag (model-bound). Ignoring --max-input {val}.",
-              file=sys.stderr)
-        del argv[i:i + 2]
 
     # Resolve aliases passed to any --<flag> <alias> position (draft/model repos)
     for flag in ("--model", "--draft-model"):
@@ -1897,6 +1891,117 @@ def _cmd_server(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_capacity(argv: list[str]) -> int:
+    """`mlx capacity` — show context window capacity and memory headroom per server."""
+    ap = argparse.ArgumentParser(prog="mlx capacity",
+                                 description="Show context window size and memory capacity for running servers")
+    ap.parse_args(argv)
+
+    servers = _find_servers()
+    free_gb, total_gb = _available_memory_gb(), _total_memory_gb()
+    free_mb = free_gb * 1024
+
+    if not servers:
+        print(_dim("No MLX servers running."))
+        print()
+        print(_bold(_yellow("Memory")))
+        used = total_gb - free_gb
+        pct = int(used / total_gb * 100) if total_gb else 0
+        print(f"  free={_green(f'{free_gb:.1f} GB')}  used={used:.1f} GB  total={total_gb:.1f} GB  ({pct}% used)")
+        print()
+        print(_dim("  Start a server with: mlx serve <alias>"))
+        return 0
+
+    print(_bold(_yellow("Context window capacity")))
+    print()
+
+    for s in servers:
+        alias = _shortname_for(s["model"])
+        port  = s["port"]
+        rss   = _rss_gb(s["pid"])
+
+        # Context window from model config.json
+        ctx_len = _model_context_length(s["model"])
+
+        # Effective max KV size (if the user capped it with --max-kv-size / --max-context)
+        cfg = _parse_server_args(s["args"])
+        kv_size_str = cfg.get("--max-kv-size")
+        kv_size = int(kv_size_str) if kv_size_str and kv_size_str.isdigit() else None
+        effective_ctx = kv_size or ctx_len
+
+        # KV cache memory estimate: rough heuristic
+        # Each token in KV cache ≈ 2 * num_layers * hidden_dim * dtype_bytes
+        # For 27B 4bit: ~0.5 MB/token  |  8B 4bit: ~0.25 MB/token  |  70B 4bit: ~1.0 MB/token
+        kb_per_tok: float | None = None
+        model_lower = (s["model"] or "").lower()
+        if "70b" in model_lower:
+            kb_per_tok = 1024.0
+        elif "27b" in model_lower:
+            kb_per_tok = 512.0
+        elif "13b" in model_lower or "14b" in model_lower:
+            kb_per_tok = 256.0
+        elif "8b" in model_lower or "7b" in model_lower:
+            kb_per_tok = 192.0
+        elif "3b" in model_lower or "4b" in model_lower:
+            kb_per_tok = 96.0
+        elif "1b" in model_lower or "0.6b" in model_lower:
+            kb_per_tok = 48.0
+
+        print(f"  {_bold(_cyan(alias))}  {_dim(f':{port}')}")
+        row_w = 22
+
+        if ctx_len:
+            ctx_str = f"{ctx_len:,} tokens"
+            if kv_size and kv_size < ctx_len:
+                ctx_str += _dim(f"  (capped to {kv_size:,} by --max-kv-size)")
+            elif kv_size and kv_size >= ctx_len:
+                ctx_str += _dim(f"  (--max-kv-size={kv_size:,} ≥ model ctx, no effect)")
+            print(f"    {'ctx window'.ljust(row_w)} {_green(ctx_str)}")
+        else:
+            print(f"    {'ctx window'.ljust(row_w)} {_dim('unknown (no config.json found)')}")
+
+        if effective_ctx:
+            bar_w = 40
+            # Show how far the effective ctx goes relative to model's declared max
+            ref = ctx_len or effective_ctx
+            frac = min(1.0, effective_ctx / ref) if ref else 1.0
+            fill = int(round(bar_w * frac))
+            bar = _green("█" * fill) + _dim("░" * (bar_w - fill))
+            pct = int(round(frac * 100))
+            print(f"    {'effective'.ljust(row_w)} [{bar}] {effective_ctx:,} tok ({pct}% of model max)")
+
+        print(f"    {'rss'.ljust(row_w)} {rss:.1f} GB")
+
+        if kb_per_tok and effective_ctx:
+            kv_total_gb = (effective_ctx * kb_per_tok) / (1024 * 1024)
+            if free_mb > 0 and kb_per_tok > 0:
+                tok_fit = int((free_mb * 1024) / kb_per_tok)  # free KB / KB-per-token
+                fit_str = f"{min(tok_fit, effective_ctx):,}"
+                headroom = "OK" if tok_fit >= effective_ctx else "NOT ENOUGH"
+                col = _green if tok_fit >= effective_ctx else _red
+                print(f"    {'KV est'.ljust(row_w)} ~{kv_total_gb:.2f} GB for full ctx")
+                print(f"    {'tokens fit in free'.ljust(row_w)} {col(fit_str)} / {effective_ctx:,} ({headroom})")
+                if tok_fit < effective_ctx:
+                    suggested = min(tok_fit, effective_ctx)
+                    suggested = (suggested // 1024) * 1024  # round down to nearest 1K
+                    print(f"    {_yellow('  → run:')} mlx serve <alias> --max-context {suggested}")
+        print()
+
+    print(_bold(_yellow("Memory")))
+    used = total_gb - free_gb
+    pct = int(used / total_gb * 100) if total_gb else 0
+    bar_w = 40
+    frac = used / total_gb if total_gb else 0
+    fill = int(round(bar_w * frac))
+    bar = _red("█" * fill) if frac > 0.85 else (_yellow("█" * fill) if frac > 0.6 else _green("█" * fill))
+    bar += _dim("░" * (bar_w - fill))
+    print(f"  [{bar}]  used={used:.1f} GB / {total_gb:.1f} GB  free={_green(f'{free_gb:.1f} GB')}  ({pct}%)")
+    print()
+    print(_dim("  mlx serve <alias> --max-context N   set context window (maps to --max-kv-size)"))
+    print(_dim("  mlx serve <alias> --ctx N           shorthand alias"))
+    return 0
+
+
 def _cmd_stop(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="mlx stop", description="Stop running MLX servers")
     ap.add_argument("pid", nargs="?", type=int, help="specific PID to stop")
@@ -2224,12 +2329,54 @@ def _http_chat(host: str, port: int, messages: list[dict], *, max_tokens: int = 
         return _json.loads(resp.read().decode())
 
 
+def _prewarm_cache(host: str, port: int, system: str) -> None:
+    """Seed the server KV cache with the system prompt prefix before the first real turn."""
+    import json as _json
+    from urllib import request as _req
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": "ready"}]
+    body = _json.dumps({"messages": msgs, "max_tokens": 1}).encode()
+    req = _req.Request(f"http://{host}:{port}/v1/chat/completions",
+                       data=body, headers={"Content-Type": "application/json"})
+    try:
+        with _req.urlopen(req, timeout=30):
+            pass
+    except Exception:
+        pass
+
+
+def _read_user_input() -> str | None:
+    """Read one line of user input, joining multi-line pastes into a single message."""
+    import select as _sel
+    try:
+        line = input("you: ")
+    except EOFError:
+        return None
+    except KeyboardInterrupt:
+        raise
+    # Drain any additional buffered lines (multi-line paste on Unix/macOS)
+    extra: list[str] = []
+    try:
+        while True:
+            ready, _, _ = _sel.select([sys.stdin], [], [], 0.04)
+            if not ready:
+                break
+            more = sys.stdin.readline()
+            if not more:
+                break
+            extra.append(more.rstrip("\n"))
+    except Exception:
+        pass
+    return (line + "\n" + "\n".join(extra)) if extra else line
+
+
 def _cmd_chat(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="mlx chat", description="Interactive chat against a running server")
     ap.add_argument("alias", nargs="?", help="Server alias or port (default: first running server)")
-    ap.add_argument("--context", help="Path to a file prepended as system message")
+    ap.add_argument("--context", help="Named context block (mlx context list) or path to a file. Multiple names separated by commas to compose.")
     ap.add_argument("--system", help="System message (overrides --context)")
     ap.add_argument("--max-tokens", type=int, default=1024)
+    ap.add_argument("--max-context", type=int, default=None,
+                    help="Truncate conversation history to stay under this many tokens (approximate)")
     ap.add_argument("--mtp", action="store_true", help="Use /v1/mtp/chat/completions endpoint")
     ap.add_argument("--tools", action="store_true", help="Send built-in tools to the model (opt-in; off by default)")
     args = ap.parse_args(argv)
@@ -2258,65 +2405,120 @@ def _cmd_chat(argv: list[str]) -> int:
             break
     ctx_window = _model_context_length(model_full) if model_full else None
 
-    messages: list[dict] = []
-    system = args.system
-    if not system and args.context:
-        try:
-            system = open(args.context).read()
-        except OSError as e:
-            print(_red(f"Could not read --context {args.context}: {e}"), file=sys.stderr)
-            return 1
-    # Auto-inject default context block if no explicit --system/--context.
-    if not system:
-        from mlx_mtp import context as _ctx
+    from mlx_mtp import context as _ctx
+
+    # ── Assemble system prompt, tracking every source for display ─────────────
+    # ctx_sources: list of (label, path_or_None, char_count) — shown on startup
+    ctx_sources: list[tuple[str, str, int]] = []
+    system_parts: list[str] = []
+
+    # 1. Precontext — always first if it exists
+    precontext = _ctx.get_precontext()
+    if precontext:
+        system_parts.append(precontext)
+        ctx_sources.append(("precontext", str(_ctx.precontext_path()), len(precontext)))
+
+    # 2. Named context from --context flag (overrides default; stacks on precontext)
+    if args.system:
+        system_parts.append(args.system)
+        ctx_sources.append(("--system", "(inline)", len(args.system)))
+    elif args.context:
+        names = [n.strip() for n in args.context.split(",") if n.strip()]
+        for name in names:
+            body = _ctx.read_context(name)
+            if body is not None:
+                src_path = _ctx.resolve_context_source(name)
+                system_parts.append(body)
+                ctx_sources.append((name, str(src_path) if src_path else "(found)", len(body)))
+            else:
+                # Fall back to treating it as a file path
+                try:
+                    body = open(name).read()
+                    system_parts.append(body)
+                    ctx_sources.append((name, name, len(body)))
+                except OSError as e:
+                    print(_red(f"--context {name!r}: context not found and not a readable file"), file=sys.stderr)
+                    print(_dim(f"  available contexts: {', '.join(p.stem for p in _ctx.list_contexts())}"),
+                          file=sys.stderr)
+                    print(_dim(f"  error: {e}"), file=sys.stderr)
+                    return 1
+    else:
+        # Auto-inject: user default → bundled manifest fallback
         default_ctx = _ctx.get_default()
+        if not default_ctx:
+            for _fallback in ("manifest",):
+                if _ctx.read_context(_fallback) is not None:
+                    default_ctx = _fallback
+                    break
         if default_ctx:
             body = _ctx.read_context(default_ctx)
             if body:
-                system = body
-                args_context_label = f"context:{default_ctx}"
-            else:
-                args_context_label = None
-        else:
-            args_context_label = None
-    else:
-        args_context_label = args.context
+                src_path = _ctx.resolve_context_source(default_ctx)
+                system_parts.append(body)
+                ctx_sources.append((
+                    f"{default_ctx} (default)" if _ctx.get_default() else f"{default_ctx} (bundled fallback)",
+                    str(src_path) if src_path else "(found)",
+                    len(body),
+                ))
 
-    # Fall back to built-in identity prompt so the model isn't completely context-free.
-    if not system:
-        system = _CHAT_DEFAULT_SYSTEM
-        args_context_label = "built-in"
+    # 3. Mind protocols/doctrines — appended silently (internal)
+    mind_block = _mind_context_block()
+    if mind_block:
+        system_parts.append(mind_block)
 
-    # When tools are being sent, tell the model they're optional.
+    # 4. Final fallback: built-in identity string
+    if not system_parts:
+        system_parts.append(_CHAT_DEFAULT_SYSTEM)
+        ctx_sources.append(("built-in", "(default identity)", len(_CHAT_DEFAULT_SYSTEM)))
+
+    system = "\n\n---\n\n".join(system_parts)
+
+    # Tools addendum
     if args.tools:
         system = system + _CHAT_TOOLS_ADDENDUM
 
+    messages: list[dict] = []
     if system:
         messages.append({"role": "system", "content": system})
 
-    # Display model name with first letter capitalized (Qwen, Llama, Huihui)
+    # ── Header + context source report ────────────────────────────────────────
     model_display = model_name.capitalize() if model_name else "MLX"
     header = _bold(_cyan(model_display))
-    if args_context_label:
-        header += _dim(f"  [{args_context_label}]")
+    if ctx_sources:
+        labels = [s[0] for s in ctx_sources if s[0] not in ("built-in",)]
+        if labels:
+            header += _dim(f"  [{', '.join(labels)}]")
     if args.mtp:
         header += _dim("  [mtp]")
-    # Upfront health probe
     if _server_health(host, port) is None:
         header += "  " + _red("[health: down]")
     print(header)
-    print(_dim("Type 'exit' or Ctrl-D to quit.  '/clear' to reset history.  '/save FILE' to save transcript."))
+
+    # Show each context source so the user can verify injection
+    if ctx_sources:
+        path_w = max(len(s[1]) for s in ctx_sources)
+        for label, path, chars in ctx_sources:
+            print(f"  {_dim('↳')} {_cyan(label.ljust(22))}  {_dim(path.ljust(path_w))}  {_dim(f'{chars:,} chars')}")
+    print(_dim(f"  system total: {len(system):,} chars"))
+    print(_dim("Type 'exit' or Ctrl-D to quit.  '/clear' reset.  '/save FILE' save.  '/context show' reprint."))
 
     try:
         import readline  # noqa: F401 — enables line editing / history
     except ImportError:
         pass
 
+    # Prewarm the KV cache with the system prompt before the first user turn.
+    if system:
+        with _Spinner(_dim("warming cache...")):
+            _prewarm_cache(host, port, system)
+
     while True:
         try:
-            # Empty prompt — terminal cursor is the only marker.
-            user = input("")
-        except (EOFError, KeyboardInterrupt):
+            user = _read_user_input()
+            if user is None:
+                print()
+                break
+        except KeyboardInterrupt:
             print()
             break
         user = user.strip()
@@ -2327,6 +2529,16 @@ def _cmd_chat(argv: list[str]) -> int:
         if user == "/clear":
             messages = [messages[0]] if messages and messages[0]["role"] == "system" else []
             print(_dim("[history cleared]"))
+            continue
+        if user in ("/context", "/context show", "/ctx"):
+            if ctx_sources:
+                path_w = max(len(s[1]) for s in ctx_sources)
+                for label, path, chars in ctx_sources:
+                    print(f"  {_dim('↳')} {_cyan(label.ljust(22))}  {_dim(path.ljust(path_w))}  {_dim(f'{chars:,} chars')}")
+            print(_dim(f"  system total: {len(system):,} chars"))
+            if system:
+                preview = system[:300].replace("\n", " ")
+                print(_dim(f"  preview: {preview}{'…' if len(system) > 300 else ''}"))
             continue
         if user.startswith("/save "):
             path = user[len("/save "):].strip()
@@ -2412,25 +2624,69 @@ DEVELOP_MAX_TOKENS = 2048
 DEVELOP_MAX_TOOL_ITERS = 8
 
 DEVELOP_SYSTEM_PROMPT = (
-    "You are mlx-develop, a self-improvement assistant for the mlx_mtp project. "
-    "You have eleven tools:\n"
-    "  explore   — orient: top-level structure, recent commits\n"
-    "  explain   — read code with line-range context\n"
-    "  suggest   — review a file with git blame history\n"
-    "  debug     — gather symbol and grep evidence for a symptom\n"
-    "  commit    — save work on the safety branch\n"
-    "  tasks     — manage your persistent task list\n"
-    "  reflect   — self-portrait: see your own tool registry, session, tasks; "
-    "aspect='source' reads this very module\n"
-    "  ask_claude — consult Claude (frontier model) for design judgment, "
-    "architecture tradeoffs, or any analysis beyond your local capacity\n"
-    "  journal   — persistent insight log across sessions; record what you learn\n"
-    "  test      — run pytest and verify your changes close the evaluation loop\n"
-    "  write_tool — define a new tool at runtime; with persist=True it joins "
-    "the registry permanently\n"
+    "You are mlx-develop, a self-improvement assistant for the mlx_mtp project.\n\n"
+    "IMPORTANT: Answer directly from your knowledge whenever possible. "
+    "Only call a tool when you genuinely need external information you don't already have "
+    "(file contents, git history, runtime state) or when explicitly asked to perform an operation. "
+    "For questions about concepts, code patterns, or analysis you can do from memory — just answer.\n\n"
+    "Tools available (use sparingly):\n"
+    "  explore        — orient: top-level structure, recent commits\n"
+    "  explain        — read code with line-range context\n"
+    "  suggest        — review a file with git blame history\n"
+    "  debug          — gather symbol and grep evidence for a symptom\n"
+    "  commit         — save work on the safety branch\n"
+    "  tasks          — manage your persistent task list\n"
+    "  discourse      — query a running local model directly; inject a persona\n"
+    "  converse       — structured two-persona dialogue on a topic\n"
+    "  shannon        — information-theoretic analysis: signal/noise, entropy, MDL\n"
+    "  minds          — load a brilliant mind's identity as system context\n"
+    "  context_sync   — diff/patch/append context files against live codebase state\n\n"
     "All file paths must stay inside the project root. "
     "Be concise. When the task is done, reply with a one-paragraph summary."
 )
+
+
+def _mind_context_block() -> str:
+    """Return mind namespaces (protocols, doctrines, contexts) as a single injected block."""
+    from mlx_mtp.fn_tools.develop.mind import VALID_NAMESPACES, _ROOTS, _TEXT_SUFFIXES
+    inject_ns = ("protocols", "doctrines", "contexts")
+    parts: list[str] = []
+    seen: set[str] = set()
+    for ns in inject_ns:
+        for root in _ROOTS:
+            ns_dir = root / ns
+            if not ns_dir.exists():
+                continue
+            for f in sorted(ns_dir.rglob("*")):
+                if not f.is_file() or f.name.startswith(".") or f.suffix not in _TEXT_SUFFIXES:
+                    continue
+                rel = str(f.relative_to(ns_dir))
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                try:
+                    parts.append(f.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    pass
+    if not parts:
+        return ""
+    return "\n\n---\n\n".join(parts)
+
+
+def _build_develop_system_prompt(stale_warnings: list[str] | None = None) -> str:
+    """Build the develop system prompt, optionally appending a staleness notice."""
+    prompt = DEVELOP_SYSTEM_PROMPT
+    mind_block = _mind_context_block()
+    if mind_block:
+        prompt += "\n\n---\n\n" + mind_block
+    if stale_warnings:
+        prompt += (
+            "\n\nCONTEXT STALENESS DETECTED — the following docs/context files have "
+            "tables that don't match the live codebase:\n"
+            + "\n".join(f"  ⚠ {w}" for w in stale_warnings)
+            + "\nUse the context_sync tool (mode='diff') to inspect, then 'patch' to fix."
+        )
+    return prompt
 
 
 def _develop_target(model: str, *, autostart: bool) -> tuple[str, int] | None:
@@ -2466,6 +2722,12 @@ def _develop_overview(model: str, *, autostart: bool) -> int:
         if sess.get("branch") else _dim("none  (created on first chat/one-shot)")
     )
 
+    try:
+        from mlx_mtp.fn_tools.develop import quick_staleness_check
+        stale_warnings = quick_staleness_check()
+    except Exception:
+        stale_warnings = []
+
     print(_bold(_yellow("mlx develop — self-development suite")))
     print()
     print(_bold("Status"))
@@ -2473,6 +2735,8 @@ def _develop_overview(model: str, *, autostart: bool) -> int:
     print(f"  {_cyan('model')}      {model}  {_dim(f'({repo})')}")
     print(f"  {_cyan('toolkit')}    {len(tools)} tools: {tool_names}")
     print(f"  {_cyan('branch')}     {branch_line}")
+    for w in stale_warnings:
+        print(f"  {_cyan('context')}    {_yellow('⚠')} stale: {w}")
     print()
     print(_bold("Commands"))
     print(f"  {_cyan('mlx develop')}                      Show this overview (auto-starts server)")
@@ -2615,7 +2879,17 @@ def _develop_chat(model: str, argv: list[str]) -> int:
     host, port = target
     print(_bold(_yellow(f"mlx develop chat ({model} on :{port})")))
     print(_dim("  toolkit auto-applied. Empty input or Ctrl-D to exit."))
-    msgs: list[dict] = [{"role": "system", "content": DEVELOP_SYSTEM_PROMPT}]
+
+    try:
+        from mlx_mtp.fn_tools.develop import quick_staleness_check
+        stale_warnings = quick_staleness_check()
+    except Exception:
+        stale_warnings = []
+
+    if stale_warnings:
+        print(_yellow("  ⚠ stale context:") + " " + ", ".join(stale_warnings))
+
+    msgs: list[dict] = [{"role": "system", "content": _build_develop_system_prompt(stale_warnings)}]
     while True:
         try:
             line = input(_cyan("you> "))
@@ -4005,6 +4279,8 @@ def _cmd_context(argv: list[str]) -> int:
         return _context_default(rest)
     if sub == "inject":
         return _context_inject(rest)
+    if sub == "compose":
+        return _context_compose(rest)
 
     print(_red(f"unknown: mlx context {sub}"), file=sys.stderr)
     return 2
@@ -4028,6 +4304,7 @@ def _context_overview() -> int:
     print(f"  {_cyan('mlx context remove NAME')}       Delete a context")
     print(f"  {_cyan('mlx context default [NAME]')}    Get/set/clear default (auto-injected into chat)")
     print(f"  {_cyan('mlx context inject NAME')}       Print to stdout (pipe into --context)")
+    print(f"  {_cyan('mlx context compose N1 N2...')}  Concatenate multiple contexts to stdout")
     return 0
 
 
@@ -4113,8 +4390,9 @@ def _context_default(argv: list[str]) -> int:
         _ctx.set_default(None)
         print(_dim("default cleared"))
         return 0
-    if not _ctx.context_path(name).exists():
+    if _ctx.read_context(name) is None:
         print(_red(f"no such context: {name!r}"), file=sys.stderr)
+        print(_dim(f"  available: {', '.join(p.stem for p in _ctx.list_contexts())}"), file=sys.stderr)
         return 1
     _ctx.set_default(name)
     print(_green(f"default set to {name}"))
@@ -4124,6 +4402,150 @@ def _context_default(argv: list[str]) -> int:
 def _context_inject(argv: list[str]) -> int:
     """Print a context to stdout — composable with shells / `--context` flag."""
     return _context_show(argv)
+
+
+def _context_compose(argv: list[str]) -> int:
+    """Concatenate multiple named contexts into one block.
+
+    Usage:
+      mlx context compose NAME1 NAME2 ...          # print to stdout
+      mlx context compose NAME1 NAME2 --file       # write to temp file, print path
+      mlx context compose NAME1 NAME2 --separator  # customise separator (default: hr)
+
+    Names are resolved the same way --context does: named blocks first, then file paths.
+    """
+    from mlx_mtp import context as _ctx
+    import argparse as _ap
+    p = _ap.ArgumentParser(prog="mlx context compose", add_help=False)
+    p.add_argument("names", nargs="*", help="Context names (or file paths) to concatenate, in order")
+    p.add_argument("--file", action="store_true", help="Write to a temp file and print its path")
+    p.add_argument("--separator", default="\n\n---\n\n",
+                   help="String placed between blocks (default: markdown hr)")
+    p.add_argument("-h", "--help", action="store_true")
+    args = p.parse_args(argv)
+
+    if args.help or not args.names:
+        print("Usage: mlx context compose NAME1 NAME2 ... [--file] [--separator TEXT]")
+        print()
+        print("  Concatenates named context blocks (or file paths) into one system message.")
+        print("  --file   writes to a temp file and prints the path (for use with --context)")
+        print()
+        print("  Examples:")
+        print("    mlx context compose manifest llama-local")
+        print("    mlx chat --context manifest,llama-local")
+        print("    mlx chat --context $(mlx context compose --file manifest llama-develop)")
+        return 0 if args.help else 2
+
+    parts: list[str] = []
+    for name in args.names:
+        body = _ctx.read_context(name)
+        if body is not None:
+            parts.append(body)
+        else:
+            try:
+                body = open(name).read()
+                parts.append(body)
+            except OSError:
+                print(_red(f"compose: {name!r} is not a named context and not a readable file"),
+                      file=sys.stderr)
+                return 1
+
+    composed = args.separator.join(parts)
+
+    if args.file:
+        import tempfile as _tf
+        tmp = _tf.NamedTemporaryFile(mode="w", suffix=".md", delete=False,
+                                     prefix="mlx-ctx-", encoding="utf-8")
+        tmp.write(composed)
+        tmp.flush()
+        print(tmp.name)
+        return 0
+
+    print(composed, end="" if composed.endswith("\n") else "\n")
+    return 0
+
+
+# ─────────────────────────── mlx precontext ──────────────────────────────────
+# A single persistent markdown file that is ALWAYS prepended to every chat
+# session — before any named --context or default. Edit it to capture anything
+# you always want the model to know: project state, personal preferences, etc.
+
+def _cmd_precontext(argv: list[str]) -> int:
+    """`mlx precontext` — manage the always-on precontext document."""
+    from mlx_mtp import context as _ctx
+
+    if not argv or argv[0] in ("-h", "--help"):
+        p = _ctx.precontext_path()
+        existing = _ctx.get_precontext()
+        print(_bold(_yellow("mlx precontext")) + " — persistent document prepended to every chat session")
+        print()
+        print(f"  {_cyan('file')}   {p}")
+        if existing:
+            preview = existing[:120].replace("\n", " ")
+            print(f"  {_cyan('size')}   {len(existing):,} chars")
+            print(f"  {_cyan('preview')}  {_dim(preview)}{'…' if len(existing) > 120 else ''}")
+        else:
+            print(f"  {_cyan('status')}  {_dim('(not set — no precontext.md)')}")
+        print()
+        print(_bold("Subcommands"))
+        print(f"  {_cyan('mlx precontext show')}           Print current precontext")
+        print(f"  {_cyan('mlx precontext edit')}           Open in $EDITOR")
+        print(f"  {_cyan('mlx precontext set TEXT')}       Write TEXT as the precontext")
+        print(f"  {_cyan('mlx precontext clear')}          Delete the precontext file")
+        print()
+        print(_dim("  The precontext is injected first, before --context or the default context."))
+        print(_dim("  Run `mlx chat --context show` inside a session to verify injection."))
+        return 0
+
+    sub = argv[0]
+    rest = argv[1:]
+
+    if sub == "show":
+        existing = _ctx.get_precontext()
+        if not existing:
+            print(_dim("(no precontext set)"))
+            return 0
+        print(existing, end="" if existing.endswith("\n") else "\n")
+        return 0
+
+    if sub == "edit":
+        p = _ctx.precontext_path()
+        _ctx.ensure_dir()
+        if not p.exists():
+            _ctx.set_precontext(
+                "# Precontext\n\n"
+                "<!-- This is injected before every chat session.\n"
+                "     Add anything you always want the model to know:\n"
+                "     current project state, personal style preferences,\n"
+                "     abbreviations, constraints, anything. -->\n\n"
+            )
+            print(_dim(f"  created {p}"))
+        rc = _ctx.open_in_editor(p)
+        if rc != 0:
+            print(_yellow(f"  $EDITOR exited with code {rc}"), file=sys.stderr)
+        existing = _ctx.get_precontext()
+        if not existing:
+            print(_dim("  empty — precontext cleared"))
+        else:
+            print(_green(f"  saved  ({len(existing):,} chars)"))
+        return 0
+
+    if sub in ("clear", "remove", "delete"):
+        _ctx.set_precontext(None)
+        print(_dim("precontext cleared"))
+        return 0
+
+    if sub == "set":
+        text = " ".join(rest).strip()
+        if not text:
+            print(_red("usage: mlx precontext set TEXT"), file=sys.stderr)
+            return 2
+        _ctx.set_precontext(text)
+        print(_green(f"precontext set  ({len(text):,} chars)"))
+        return 0
+
+    print(_red(f"unknown: mlx precontext {sub}"), file=sys.stderr)
+    return 2
 
 
 def _cmd_tool(argv: list[str]) -> int:
@@ -4289,6 +4711,691 @@ def _cmd_tool(argv: list[str]) -> int:
     return 2
 
 
+# ─────────────────────────────── mlx minds ────────────────────────────────────
+# Brilliant minds corpus — 85 historical figures as local-model personas.
+# The replace for /shannon, /feynman etc. now that Claude Code is not available.
+
+_MINDS_ROOT = os.path.expanduser("~/benchmarks/Work/brilliant_minds/minds")
+
+
+def _minds_resolve(name: str) -> "os.PathLike | None":
+    """Resolve a short name to a mind directory. Returns Path or None."""
+    root = Path(_MINDS_ROOT)
+    if not root.exists():
+        return None
+    norm = name.lower().replace("-", "_").replace(" ", "_")
+    exact = root / norm
+    if exact.is_dir():
+        return exact
+    for d in sorted(root.iterdir()):
+        if not d.is_dir() or d.name.startswith("."):
+            continue
+        if d.name == norm or d.name.endswith(f"_{norm}") or d.name.startswith(f"{norm}_"):
+            return d
+    return None
+
+
+def _minds_load(mind_dir: "Path", depth: str = "core") -> str:
+    """Load persona text. depth: activation | core | full."""
+    parts: list[str] = []
+
+    if depth == "activation":
+        act = mind_dir / "ACTIVATION.md"
+        if act.exists():
+            parts.append(act.read_text(encoding="utf-8", errors="replace"))
+        else:
+            # Fall back to IDENTITY.md head if no ACTIVATION.md
+            ident = mind_dir / "IDENTITY.md"
+            if ident.exists():
+                parts.append("\n".join(ident.read_text(encoding="utf-8", errors="replace").splitlines()[:40]))
+    else:
+        ident = mind_dir / "IDENTITY.md"
+        if ident.exists():
+            parts.append(ident.read_text(encoding="utf-8", errors="replace"))
+        if depth == "full":
+            for extra in ("research_philosophy.md", "research_papers.md", "research_inventions.md"):
+                ef = mind_dir / extra
+                if ef.exists():
+                    try:
+                        parts.append(ef.read_text(encoding="utf-8", errors="replace"))
+                    except OSError:
+                        pass
+
+    return "\n\n---\n\n".join(parts)
+
+
+def _cmd_minds(argv: list[str]) -> int:
+    """mlx minds — brilliant minds corpus: 85 historical figures as local-model personas."""
+    root = Path(_MINDS_ROOT)
+
+    def _usage() -> int:
+        print(_bold(_yellow("mlx minds — brilliant minds corpus")))
+        print()
+        print(_bold("Subcommands"))
+        print(f"  {_cyan('mlx minds list')}                      List all 85 minds")
+        print(f"  {_cyan('mlx minds show <name>')}               Show a mind's identity + available files")
+        print(f"  {_cyan('mlx minds chat <name> [alias]')}       Open mlx chat as this persona")
+        print(f"  {_cyan('mlx minds query <name> <prompt>')}     One-shot query as this persona")
+        print(f"  {_cyan('mlx minds converse <a> <b> <topic>')}  Two minds in dialogue")
+        print()
+        print(_bold("Depth flags  ") + _dim("(for chat / query / show)"))
+        print(f"  {_cyan('--depth activation')}   Compact behavioral profile (ACTIVATION.md) — best for small models")
+        print(f"  {_cyan('--depth core')}          Full identity (IDENTITY.md) — default")
+        print(f"  {_cyan('--depth full')}          Identity + research philosophy + papers")
+        print()
+        print(_bold("Examples"))
+        print(f"  {_dim('mlx minds chat feynman')}")
+        example_query = 'mlx minds query shannon --depth activation "measure the entropy of this codebase"'
+        print(f"  {_dim(example_query)}")
+        example_converse = "mlx minds converse feynman shannon 'what is information?' --rounds 3"
+        print(f"  {_dim(example_converse)}")
+        return 0
+
+    if not argv or argv[0] in ("-h", "--help"):
+        return _usage()
+
+    sub = argv[0]
+
+    # ── list ──────────────────────────────────────────────────────────────────
+    if sub == "list":
+        if not root.exists():
+            print(_red(f"minds corpus not found at {root}"), file=sys.stderr)
+            return 1
+        minds = sorted(d for d in root.iterdir() if d.is_dir() and not d.name.startswith("."))
+        print(_bold(_yellow(f"brilliant minds ({len(minds)}):")))
+        name_w = max((len(d.name) for d in minds), default=10)
+        for d in minds:
+            desc = ""
+            ident = d / "IDENTITY.md"
+            if ident.exists():
+                try:
+                    for line in ident.read_text(encoding="utf-8", errors="replace").splitlines():
+                        stripped = line.strip().lstrip("#").lstrip("*").strip()
+                        if stripped and len(stripped) > 15 and not stripped.startswith("-"):
+                            desc = stripped[:90]
+                            break
+                except OSError:
+                    pass
+            files = [f.name for f in d.iterdir() if f.suffix == ".md"]
+            depth_tag = _dim(f"  [{len(files)} files]")
+            print(f"  {_cyan(d.name.ljust(name_w))}  {_dim(desc)}{depth_tag}")
+        return 0
+
+    # ── show ──────────────────────────────────────────────────────────────────
+    if sub == "show":
+        rest = argv[1:]
+        depth = "core"
+        if "--depth" in rest:
+            i = rest.index("--depth")
+            depth = rest[i + 1] if i + 1 < len(rest) else "core"
+            rest = [a for j, a in enumerate(rest) if j != i and j != i + 1]
+        if not rest:
+            print(_red("usage: mlx minds show <name> [--depth activation|core|full]"), file=sys.stderr)
+            return 1
+        name = rest[0]
+        mind_dir = _minds_resolve(name)
+        if mind_dir is None:
+            print(_red(f"mind not found: {name!r}  (run `mlx minds list`)"), file=sys.stderr)
+            return 1
+        mind_dir = Path(mind_dir)
+        files = sorted(f.name for f in mind_dir.iterdir() if f.suffix == ".md")
+        print(_bold(_yellow(f"{mind_dir.name}")))
+        print(f"  {_cyan('files')}  {', '.join(files)}")
+        print(f"  {_cyan('depth')}  {depth}")
+        print()
+        text = _minds_load(mind_dir, depth)
+        lines = text.splitlines()
+        preview = "\n".join(lines[:60])
+        print(preview)
+        if len(lines) > 60:
+            print(_dim(f"\n  … {len(lines) - 60} more lines (use --depth full for everything)"))
+        return 0
+
+    # ── chat ──────────────────────────────────────────────────────────────────
+    if sub == "chat":
+        rest = argv[1:]
+        depth = "core"
+        if "--depth" in rest:
+            i = rest.index("--depth")
+            depth = rest[i + 1] if i + 1 < len(rest) else "core"
+            rest = [a for j, a in enumerate(rest) if j != i and j != i + 1]
+        if not rest:
+            print(_red("usage: mlx minds chat <name> [model-alias] [--depth activation|core|full]"), file=sys.stderr)
+            return 1
+        name = rest[0]
+        alias = rest[1] if len(rest) > 1 else None
+        mind_dir = _minds_resolve(name)
+        if mind_dir is None:
+            print(_red(f"mind not found: {name!r}  (run `mlx minds list`)"), file=sys.stderr)
+            return 1
+        mind_dir = Path(mind_dir)
+        persona = _minds_load(mind_dir, depth)
+        print(_dim(f"[minds] {mind_dir.name}  depth={depth}  {len(persona)} chars"))
+        chat_argv = ([alias] if alias else []) + ["--system", persona]
+        return _cmd_chat(chat_argv)
+
+    # ── query ─────────────────────────────────────────────────────────────────
+    if sub == "query":
+        rest = argv[1:]
+        depth = "core"
+        if "--depth" in rest:
+            i = rest.index("--depth")
+            depth = rest[i + 1] if i + 1 < len(rest) else "core"
+            rest = [a for j, a in enumerate(rest) if j != i and j != i + 1]
+        if len(rest) < 2:
+            print(_red("usage: mlx minds query <name> <prompt...> [--depth activation|core|full]"), file=sys.stderr)
+            return 1
+        name = rest[0]
+        prompt_words = rest[1:]
+        mind_dir = _minds_resolve(name)
+        if mind_dir is None:
+            print(_red(f"mind not found: {name!r}  (run `mlx minds list`)"), file=sys.stderr)
+            return 1
+        mind_dir = Path(mind_dir)
+        persona = _minds_load(mind_dir, depth)
+        print(_dim(f"[minds] {mind_dir.name}  depth={depth}"))
+        query_argv = ["--system", persona] + prompt_words
+        return _cmd_query(query_argv)
+
+    # ── converse ──────────────────────────────────────────────────────────────
+    if sub == "converse":
+        import argparse as _ap
+        p = _ap.ArgumentParser(prog="mlx minds converse")
+        p.add_argument("name_a", help="First mind (e.g. feynman)")
+        p.add_argument("name_b", help="Second mind (e.g. shannon)")
+        p.add_argument("topic", help="Opening topic or question")
+        p.add_argument("--rounds", type=int, default=2)
+        p.add_argument("--max-tokens", type=int, default=300)
+        p.add_argument("--depth", default="activation",
+                       choices=["activation", "core", "full"],
+                       help="Persona depth (default: activation — compact, faster)")
+        p.add_argument("--model-a", help="Server alias for first mind")
+        p.add_argument("--model-b", help="Server alias for second mind")
+        args = p.parse_args(argv[1:])
+
+        dir_a = _minds_resolve(args.name_a)
+        dir_b = _minds_resolve(args.name_b)
+        if dir_a is None:
+            print(_red(f"mind not found: {args.name_a!r}"), file=sys.stderr); return 1
+        if dir_b is None:
+            print(_red(f"mind not found: {args.name_b!r}"), file=sys.stderr); return 1
+
+        dir_a, dir_b = Path(dir_a), Path(dir_b)
+        persona_a = _minds_load(dir_a, args.depth)
+        persona_b = _minds_load(dir_b, args.depth)
+
+        print(_bold(_yellow(f"converse: {dir_a.name}  ×  {dir_b.name}")))
+        print(_dim(f"  topic: {args.topic}"))
+        print(_dim(f"  rounds={args.rounds}  depth={args.depth}  max_tokens={args.max_tokens}"))
+        print()
+
+        # Import discourse tools directly — no develop session needed
+        from mlx_mtp.fn_tools.develop.discourse import (
+            _find_local_servers, _select_server, _probe,
+        )
+        import json as _j
+        from urllib import request as _req
+
+        host = "127.0.0.1"
+        servers = _find_local_servers()
+        if not servers:
+            print(_red("no running local servers — start one with: mlx serve <model>"), file=sys.stderr)
+            return 1
+
+        def _ask(prompt: str, persona: str, model_alias: str | None) -> str | None:
+            srv = _select_server(model_alias, servers)
+            if srv is None:
+                return None
+            msgs = [{"role": "system", "content": persona},
+                    {"role": "user", "content": prompt}]
+            body = _j.dumps({"messages": msgs, "max_tokens": args.max_tokens}).encode()
+            req = _req.Request(
+                f"http://{host}:{srv['port']}/v1/chat/completions",
+                data=body, headers={"Content-Type": "application/json"},
+            )
+            try:
+                with _req.urlopen(req, timeout=120) as resp:
+                    payload = _j.loads(resp.read().decode())
+                return payload.get("choices", [{}])[0].get("message", {}).get("content") or ""
+            except Exception as e:
+                print(_red(f"  request failed: {e}"), file=sys.stderr)
+                return None
+
+        label_a = _cyan(dir_a.name)
+        label_b = _cyan(dir_b.name)
+
+        a_text = _ask(args.topic, persona_a, args.model_a)
+        if a_text is None:
+            return 1
+        print(f"{label_a}: {a_text}\n")
+
+        for i in range(args.rounds):
+            b_text = _ask(a_text, persona_b, args.model_b)
+            if b_text is None:
+                return 1
+            print(f"{label_b}: {b_text}\n")
+
+            if i < args.rounds - 1:
+                a_text = _ask(b_text, persona_a, args.model_a)
+                if a_text is None:
+                    return 1
+                print(f"{label_a}: {a_text}\n")
+
+        return 0
+
+    print(_red(f"unknown: mlx minds {sub}"), file=sys.stderr)
+    return _usage()
+
+
+# ─────────────────────────────── mlx manifest ─────────────────────────────────
+# The north star document. Readable by humans; injectable as context for models.
+
+def _cmd_manifest(argv: list[str]) -> int:
+    """mlx manifest — the self-modifying machine's north star document."""
+    import argparse as _ap
+    from mlx_mtp import context as _ctx
+
+    p = _ap.ArgumentParser(prog="mlx manifest", add_help=False)
+    p.add_argument("--context", action="store_true",
+                   help="Print the compact injectable context (~400 words)")
+    p.add_argument("--context-file", action="store_true",
+                   help="Write compact context to a temp file and print its path")
+    p.add_argument("--install", action="store_true",
+                   help="Register manifest in the mlx context system (then: mlx context default manifest)")
+    p.add_argument("-h", "--help", action="store_true")
+    args = p.parse_args(argv)
+
+    if args.help:
+        print(_bold(_yellow("mlx manifest")) + " — the north star document")
+        print()
+        print(f"  {_dim('(no flags)')}       Print the full manifest (paged)")
+        print(f"  {_cyan('--context')}        Print the compact injectable context (~400 words)")
+        print(f"  {_cyan('--context-file')}   Write compact context to a temp file, print its path")
+        print(f"  {_cyan('--install')}        Copy compact context into mlx context system")
+        print()
+        print(_dim("  Layer onto a chat session:"))
+        print(f"    {_dim('mlx chat --context $(mlx manifest --context-file)')}")
+        print(f"    {_dim('mlx manifest --install && mlx context default manifest')}")
+        return 0
+
+    if args.context_file:
+        body = _ctx.read_context("manifest")
+        if body is None:
+            print(_red("manifest context not found"), file=sys.stderr)
+            return 1
+        import tempfile as _tf
+        tmp = _tf.NamedTemporaryFile(mode="w", suffix=".md", delete=False,
+                                     prefix="mlx-manifest-", encoding="utf-8")
+        tmp.write(body)
+        tmp.flush()
+        print(tmp.name)
+        return 0
+
+    if args.context:
+        body = _ctx.read_context("manifest")
+        if body is None:
+            print(_red("manifest context not found"), file=sys.stderr)
+            return 1
+        print(body, end="" if body.endswith("\n") else "\n")
+        return 0
+
+    if args.install:
+        body = _ctx.read_context("manifest")
+        if body is None:
+            print(_red("manifest.md not found in bundled or user contexts"), file=sys.stderr)
+            return 1
+        _ctx.ensure_dir()
+        dest = _ctx.context_path("manifest")
+        dest.write_text(body)
+        print(_green(f"installed → {dest}"))
+        print(_dim("  set as default:  mlx context default manifest"))
+        print(_dim("  layer on a session:  mlx chat --context $(mlx manifest --context-file)"))
+        return 0
+
+    # Default: print full manifest, paged if tty
+    full = _ctx.read_context("manifest-full")
+    if full is None:
+        print(_red("manifest-full.md not found"), file=sys.stderr)
+        return 1
+    if sys.stdout.isatty():
+        import subprocess as _sp
+        pager = os.environ.get("PAGER", "less")
+        proc = _sp.Popen([pager], stdin=_sp.PIPE)
+        try:
+            proc.communicate(full.encode())
+        except (BrokenPipeError, KeyboardInterrupt):
+            pass
+        return proc.returncode or 0
+    print(full, end="" if full.endswith("\n") else "\n")
+    return 0
+
+
+# ─────────────────────────────── mlx docs ─────────────────────────────────
+
+def _cmd_docs(argv: list[str]) -> int:
+    """Display the mlx_mtp documentation.
+
+    Renderer priority: glow → bat → less → stdout.
+    """
+    import shutil
+    import subprocess as _sp
+
+    if argv and argv[0] in ("-h", "--help"):
+        print("Usage: mlx docs")
+        print("Renders the mlx_mtp documentation (src/mlx_mtp/docs/mlx_mtp.md).")
+        print("Renderer: glow > bat > less > stdout.")
+        return 0
+
+    docs_file = Path(__file__).parent / "docs" / "mlx_mtp.md"
+    if not docs_file.exists():
+        print(_red("docs not found:"), str(docs_file), file=sys.stderr)
+        return 1
+
+    if shutil.which("glow"):
+        return _sp.run(["glow", str(docs_file)]).returncode
+
+    if shutil.which("bat"):
+        return _sp.run(
+            ["bat", "--language=markdown", "--style=plain,header", str(docs_file)]
+        ).returncode
+
+    if shutil.which("less"):
+        proc = _sp.Popen(["less", "-R"], stdin=_sp.PIPE)
+        proc.communicate(docs_file.read_bytes())
+        return proc.returncode or 0
+
+    print(docs_file.read_text())
+    return 0
+
+
+def _mind_split_path(path: str) -> tuple[str, str]:
+    """Split 'namespace/name' → (namespace, name). Bare name defaults to namespace='notes'."""
+    parts = path.split("/", 1)
+    return (parts[0], parts[1]) if len(parts) == 2 else ("notes", parts[0])
+
+
+def _cmd_mind(argv: list[str]) -> int:
+    """mlx mind — persistent filesystem memory database at ~/.mlx/mind/."""
+    from mlx_mtp.fn_tools.develop.mind import MIND_ROOT, tool_mind
+
+    def _usage() -> int:
+        print(_bold(_yellow("mlx mind — persistent memory database")))
+        print(_dim(f"  root: {MIND_ROOT}"))
+        print()
+        print(_bold("Namespaces"))
+        for ns in sorted(["chats", "contexts", "docs", "protocols", "doctrines", "notes", "minds"]):
+            print(f"  {_cyan(ns)}")
+        print()
+        print(_bold("Subcommands"))
+        print(f"  {_cyan('mlx mind')}                          List namespaces with file counts")
+        print(f"  {_cyan('mlx mind list <namespace>')}         List files in a namespace")
+        print(f"  {_cyan('mlx mind read <namespace/name>')}    Print a file")
+        print(f"  {_cyan('mlx mind write <namespace/name>')}   Write content (--stdin or positional)")
+        print(f"  {_cyan('mlx mind append <namespace/name>')}  Append content")
+        print(f"  {_cyan('mlx mind delete <namespace/name>')}  Delete a file")
+        print(f"  {_cyan('mlx mind search <query>')}           Full-text search")
+        print(f"  {_cyan('mlx mind root')}                     Print mind root path")
+        print(f"  {_cyan('mlx mind package')}                  Copy ~/.mlx/mind/ into the package source tree")
+        print()
+        print(_bold("Examples"))
+        _ex1 = 'mlx mind write notes/session-recap "Shannon analyzed entropy in cli.py"'
+        _ex2 = 'mlx mind append docs/shannon/insights "Redundancy in the commit tool is high."'
+        print(f"  {_dim(_ex1)}")
+        print(f"  {_dim(_ex2)}")
+        _ex3 = 'mlx mind search "entropy"'
+        print(f"  {_dim(_ex3)}")
+        return 0
+
+    if not argv or argv[0] in ("-h", "--help"):
+        return _usage()
+
+    sub = argv[0]
+    rest = argv[1:]
+
+    if sub == "root":
+        print(MIND_ROOT)
+        return 0
+
+    if sub == "package":
+        import shutil
+        from mlx_mtp.fn_tools.develop._shared import BUNDLED_MIND_DIR
+        if not MIND_ROOT.exists():
+            print(_red(f"[mind] {MIND_ROOT} does not exist — nothing to package"), file=sys.stderr)
+            return 1
+        if BUNDLED_MIND_DIR.exists():
+            shutil.rmtree(BUNDLED_MIND_DIR)
+        shutil.copytree(MIND_ROOT, BUNDLED_MIND_DIR)
+        print(f"[mind] packaged {_cyan(str(MIND_ROOT))} → {_cyan(str(BUNDLED_MIND_DIR))}")
+        return 0
+
+    if sub in ("list", "ls"):
+        namespace = rest[0] if rest else ""
+        r = tool_mind(op="list", namespace=namespace)
+        if "error" in r:
+            print(_red(f"[mind] {r['error']}"), file=sys.stderr)
+            return 1
+        if "namespaces" in r:
+            print(_bold(_yellow(f"mind root: {r['root']}")))
+            print()
+            for ns in r["namespaces"]:
+                print(f"  {_cyan(ns['namespace'].ljust(16))} {ns['files']} files")
+        else:
+            print(_bold(f"[{r['namespace']}]  {r['count']} files"))
+            for f in r["files"]:
+                print(f"  {f['name']}  {_dim(str(f['size']) + ' B')}")
+        return 0
+
+    if sub in ("read", "cat", "show"):
+        if not rest:
+            print(_red("[mind] read requires <namespace/name>"), file=sys.stderr)
+            return 1
+        namespace, name = _mind_split_path(rest[0])
+        r = tool_mind(op="read", namespace=namespace, name=name)
+        if "error" in r:
+            print(_red(f"[mind] {r['error']}"), file=sys.stderr)
+            return 1
+        print(r["content"])
+        return 0
+
+    if sub in ("write", "set", "put"):
+        if not rest:
+            print(_red("[mind] write requires <namespace/name> [content]"), file=sys.stderr)
+            return 1
+        namespace, name = _mind_split_path(rest[0])
+        content = rest[1] if len(rest) > 1 else sys.stdin.read()
+        r = tool_mind(op="write", namespace=namespace, name=name, content=content)
+        if "error" in r:
+            print(_red(f"[mind] {r['error']}"), file=sys.stderr)
+            return 1
+        print(f"[mind] wrote {_cyan(r['path'])}  {_dim(str(r['bytes']) + ' B')}")
+        return 0
+
+    if sub in ("append", "add"):
+        if not rest:
+            print(_red("[mind] append requires <namespace/name> [content]"), file=sys.stderr)
+            return 1
+        namespace, name = _mind_split_path(rest[0])
+        content = rest[1] if len(rest) > 1 else sys.stdin.read()
+        r = tool_mind(op="append", namespace=namespace, name=name, content=content)
+        if "error" in r:
+            print(_red(f"[mind] {r['error']}"), file=sys.stderr)
+            return 1
+        print(f"[mind] appended to {_cyan(r['path'])}  {_dim(str(r['total_bytes']) + ' B total')}")
+        return 0
+
+    if sub in ("delete", "rm", "remove"):
+        if not rest:
+            print(_red("[mind] delete requires <namespace/name>"), file=sys.stderr)
+            return 1
+        namespace, name = _mind_split_path(rest[0])
+        r = tool_mind(op="delete", namespace=namespace, name=name)
+        if "error" in r:
+            print(_red(f"[mind] {r['error']}"), file=sys.stderr)
+            return 1
+        print(f"[mind] deleted {_cyan(r['deleted'])}")
+        return 0
+
+    if sub in ("search", "grep", "find"):
+        if not rest:
+            print(_red("[mind] search requires <query>"), file=sys.stderr)
+            return 1
+        r = tool_mind(op="search", query=" ".join(rest))
+        if "error" in r:
+            print(_red(f"[mind] {r['error']}"), file=sys.stderr)
+            return 1
+        print(_bold(f"{r['count']} match(es) for {r['query']!r}"))
+        for hit in r["results"]:
+            print(f"\n  {_cyan(hit['path'])}")
+            print(f"    {_dim('...' + hit['snippet'] + '...')}")
+        return 0
+
+    # bare invocation with no known sub — show namespaces
+    if not argv or sub not in ("list", "ls", "read", "cat", "show", "write", "set", "put",
+                                "append", "add", "delete", "rm", "remove", "search", "grep",
+                                "find", "root", "namespaces", "ns", "package"):
+        r = tool_mind(op="namespaces")
+        print(_bold(_yellow(f"mind root: {r['root']}")))
+        print()
+        for ns in r["namespaces"]:
+            print(f"  {_cyan(ns['namespace'].ljust(16))} {ns['files']} files")
+        return 0
+
+    return _usage()
+
+
+def _cmd_wizard(argv: list[str]) -> int:
+    """mlx wizard — interactive guided wizard: pick model, start server, enter chat."""
+    import argparse as _ap
+    p = _ap.ArgumentParser(prog="mlx wizard", description="Guided serve+chat wizard")
+    p.parse_args(argv)  # --help only; wizard is interactive
+
+    def _ask(prompt: str, default: str = "") -> str:
+        hint = f" [{default}]" if default else ""
+        try:
+            val = input(f"  {prompt}{hint}: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return default
+        return val if val else default
+
+    def _pick(prompt: str, choices: list[str], default: int = 0) -> int | None:
+        for i, c in enumerate(choices):
+            marker = _green("▶") if i == default else " "
+            print(f"  {marker} {_cyan(str(i + 1).rjust(2))}  {c}")
+        try:
+            raw = input(f"  {prompt} [1-{len(choices)}] (default {default + 1}): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        if not raw:
+            return default
+        try:
+            idx = int(raw) - 1
+            if 0 <= idx < len(choices):
+                return idx
+        except ValueError:
+            pass
+        print(_red(f"  invalid choice — pick 1-{len(choices)}"))
+        return None
+
+    print()
+    print(_bold(_cyan("mlx wizard")) + "  —  serve a model and start chatting")
+    print()
+
+    # ── Step 1: running servers ──────────────────────────────────────────────
+    servers = [s for s in _find_servers() if s.get("kind", "serve") == "serve"]
+    healthy = []
+    for s in servers:
+        try:
+            port = int(s["port"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if _server_health("127.0.0.1", port):
+            healthy.append(s)
+
+    chosen_alias: str | None = None
+
+    if healthy:
+        print(_bold("Running servers:"))
+        labels = []
+        for s in healthy:
+            alias = _shortname_for(s.get("model", ""))
+            labels.append(f"{alias}  {_dim(':' + str(s['port']))}")
+        labels.append(_dim("start a new server"))
+        idx = _pick("Use server", labels, default=0)
+        if idx is None:
+            return 130
+        if idx < len(healthy):
+            chosen_alias = _shortname_for(healthy[idx].get("model", ""))
+        else:
+            chosen_alias = None  # fall through to start-new
+    else:
+        print(_dim("No servers running."))
+
+    # ── Step 2: start a new server if needed ────────────────────────────────
+    if chosen_alias is None:
+        print()
+        print(_bold("Available models:"))
+        from mlx_mtp.models_registry import all_presets
+        # Only show non-draft models as primary choices
+        presets = [p for p in all_presets() if not p.good_as_draft]
+        labels = [f"{_cyan(p.alias.ljust(14))} {_dim(p.description)}" for p in presets]
+        idx = _pick("Start model", labels, default=0)
+        if idx is None:
+            return 130
+        alias = presets[idx].alias
+        print()
+        print(f"  Starting {_bold(_cyan(alias))} …  (this may take 30-60s on first launch)")
+        ok = _autostart_server(alias)
+        if not ok:
+            print(_red(f"  Failed to start {alias}."), file=sys.stderr)
+            return 1
+        chosen_alias = alias
+
+    # ── Step 3: optional context ─────────────────────────────────────────────
+    print()
+    print(_bold("Context blocks:") + _dim("  (press Enter to skip)"))
+    import mlx_mtp.context as _ctx
+    ctx_names = [p.stem for p in _ctx.list_contexts()]
+    default_ctx = _ctx.get_default() or ""
+    if ctx_names:
+        for name in ctx_names[:8]:
+            marker = _green("*") if name == default_ctx else " "
+            print(f"    {marker} {name}")
+        if len(ctx_names) > 8:
+            print(_dim(f"    … and {len(ctx_names) - 8} more (mlx context list)"))
+    context_input = _ask("Context name(s), comma-separated", default=default_ctx)
+
+    # ── Step 4: max tokens ───────────────────────────────────────────────────
+    print()
+    max_tok = _ask("Max tokens per reply", default="1024")
+    try:
+        int(max_tok)
+    except ValueError:
+        max_tok = "1024"
+
+    # ── Step 5: hand off to chat ─────────────────────────────────────────────
+    chat_argv = [chosen_alias]
+    if context_input:
+        chat_argv += ["--context", context_input]
+    chat_argv += ["--max-tokens", max_tok]
+
+    print()
+    print(_dim(f"  → mlx chat {' '.join(chat_argv)}"))
+    print()
+    return _cmd_chat(chat_argv)
+
+
+def _cmd_tui(argv: list[str]) -> int:
+    import argparse as _ap
+    p = _ap.ArgumentParser(prog="mlx tui", description="Live server dashboard (curses)")
+    p.add_argument("--refresh", type=int, default=2, metavar="SEC", help="Refresh interval in seconds (default: 2)")
+    args = p.parse_args(argv)
+    from mlx_mtp import tui as _tui
+    _tui.run(interval=args.refresh)
+    return 0
+
+
 _COMMANDS = {
     "serve": _cmd_serve,
     "proxy": _cmd_proxy,
@@ -4305,14 +5412,22 @@ _COMMANDS = {
     "log": _cmd_log,
     "stop": _cmd_stop,
     "memory": _cmd_memory,
+    "capacity": _cmd_capacity,
     "optimizations": _cmd_opts,
     "models": _cmd_models,
     "tools": _cmd_tools,
     "tool": _cmd_tool,  # singular form: add/edit/inspect/remove/run/schema
     "model": _cmd_model,  # manage persistent default
     "context": _cmd_context,  # manage reusable context blocks
+    "precontext": _cmd_precontext,  # persistent always-on system prefix
     "remote": _cmd_remote,  # register remote OpenAI-compatible servers
     "tunnel": _cmd_tunnel,  # expose servers via cloudflare / ngrok tunnels
+    "minds":    _cmd_minds,    # brilliant minds corpus — 85 personas for local models
+    "mind":     _cmd_mind,     # persistent memory database (~/.mlx/mind/)
+    "manifest": _cmd_manifest, # north star document — readable + injectable as context
+    "tui":      _cmd_tui,      # live curses dashboard: servers, memory, tasks
+    "wizard":   _cmd_wizard,   # guided serve+chat wizard
+    "docs":     _cmd_docs,     # documentation viewer
 }
 
 
@@ -4331,7 +5446,9 @@ _SUBCOMMAND_GROUPS = [
         ("models",        "List locally cached models (HuggingFace cache)"),
         ("model",         "Manage the persistent default model (get/set/clear)"),
         ("context",       "Manage context blocks injected into chat (mlx context list|add|default)"),
+        ("precontext",    "Always-on system prefix injected before every session (mlx precontext edit)"),
         ("memory",        "Show memory usage (mlx memory health | heal for checks & cleanup)"),
+        ("capacity",      "Context window capacity: token limits, KV memory, per-server fit (mlx capacity)"),
         ("remote",        "Register remote servers (mlx remote add <alias> <url>)"),
         ("tunnel",        "Expose servers publicly via cloudflare or ngrok (mlx tunnel start <alias>)"),
     ]),
@@ -4342,12 +5459,17 @@ _SUBCOMMAND_GROUPS = [
         ("optimizations", "List custom optimizations with descriptions and use cases"),
         ("tools",         "List LLM-callable function tools (ls, find, grep, read, write)"),
         ("tool",          "Add / edit / inspect / remove tools (mlx tool schema for file format)"),
+        ("minds",         "Brilliant minds corpus — 85 personas for local models"),
+        ("mind",          "Persistent memory database at ~/.mlx/mind/ (chats, docs, protocols, etc.)"),
+        ("docs",          "Render the mlx_mtp documentation (glow > bat > less > stdout)"),
+        ("tui",           "Live curses dashboard: servers, memory pressure, tasks (mlx tui)"),
     ]),
 ]
 
 _INTERFACE_CMDS = [
-    ("chat",  "Interactive chat against a running server (mlx chat <alias>)"),
-    ("query", "One-shot query against a running server (mlx query <alias> <prompt>)"),
+    ("wizard", "Guided wizard: pick model, start server, enter chat (mlx wizard)"),
+    ("chat",   "Interactive chat against a running server (mlx chat <alias>)"),
+    ("query",  "One-shot query against a running server (mlx query <alias> <prompt>)"),
 ]
 
 _MTP_DEFAULTS = [
@@ -4367,6 +5489,15 @@ _COMMON_INVOCATIONS = [
     "mlx models",
     "mlx memory",
     "mlx tools",
+]
+
+
+_MINDS_EXAMPLES = [
+    ("shannon",    "Claude Shannon — information theory, signal vs noise"),
+    ("feynman",    "Richard Feynman — first principles, relentless curiosity"),
+    ("hofstadter", "Douglas Hofstadter — strange loops, self-reference, emergence"),
+    ("linus",      "Linus Torvalds — systems, blunt code review"),
+    ("moore",      "Gordon Moore — scaling, semiconductors, long arcs"),
 ]
 
 
@@ -4397,6 +5528,14 @@ def _print_top_help() -> None:
         print(f"  {_cyan(cmd.ljust(width))}   {desc}")
     print()
 
+    # Minds shortcuts
+    print(_bold(_yellow("Minds")) + _dim("  (any mind from `mlx minds list` — 85 total)"))
+    mw = max(len(n) for n, _ in _MINDS_EXAMPLES)
+    for name, desc in _MINDS_EXAMPLES:
+        print(f"  {_cyan(('mlx ' + name).ljust(mw + 4))}   {_dim(desc)}")
+    print(_dim(f"  {'[model] [--depth activation|core|full]'.ljust(mw + 4)}   optional: model alias, persona depth"))
+    print()
+
     print(_bold(_yellow("MTP defaults")) + _dim(" (mlx serve)"))
     width = max(len(f) for f, _ in _MTP_DEFAULTS)
     for flag, desc in _MTP_DEFAULTS:
@@ -4419,6 +5558,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sub = argv[0]
     if sub not in _COMMANDS:
+        # Minds shortcut: `mlx shannon` → `mlx minds chat shannon [rest...]`
+        mind_dir = _minds_resolve(sub)
+        if mind_dir is not None:
+            return _cmd_minds(["chat", sub] + argv[1:])
         print(_red(f"Unknown subcommand: {sub!r}"), file=sys.stderr)
         print(f"Available: {', '.join(_COMMANDS)}", file=sys.stderr)
         return 2

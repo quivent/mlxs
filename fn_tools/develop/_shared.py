@@ -9,11 +9,35 @@ from pathlib import Path
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]  # .../mlx-fork
-DEVELOP_STATE_DIR = Path(os.path.expanduser("~/.mlx/develop"))
+
+# Runtime state lives inside the repo under .mlx/ (gitignored).
+DEVELOP_STATE_DIR = PROJECT_ROOT / ".mlx" / "develop"
 TASKS_PATH = DEVELOP_STATE_DIR / "tasks.json"
 SESSION_PATH = DEVELOP_STATE_DIR / "session.json"
 JOURNAL_PATH = DEVELOP_STATE_DIR / "journal.jsonl"
-BRILLIANT_MINDS_ROOT = Path(os.path.expanduser("~/benchmarks/Work/brilliant_minds"))
+
+
+def _resolve_minds_root() -> Path:
+    """Locate the brilliant minds corpus.
+
+    Search order:
+      1. MLX_MINDS_ROOT env var (explicit override)
+      2. <repo>/minds/              (bundled subset, if present)
+      3. ~/benchmarks/Work/brilliant_minds  (legacy home location)
+    """
+    env = os.environ.get("MLX_MINDS_ROOT")
+    if env:
+        return Path(env).expanduser().resolve()
+    bundled = PROJECT_ROOT / "minds"
+    if bundled.exists():
+        return bundled
+    return Path(os.path.expanduser("~/benchmarks/Work/brilliant_minds"))
+
+
+BRILLIANT_MINDS_ROOT = _resolve_minds_root()
+
+MIND_ROOT = Path.home() / ".mlx" / "mind"
+BUNDLED_MIND_DIR = Path(__file__).resolve().parents[2] / "mind"  # src/mlx_mtp/mind/
 
 
 def _ensure_state_dir() -> None:
