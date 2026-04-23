@@ -112,6 +112,8 @@ class TuiConfig:
         # View preferences (panel-local)
         self.preview_mode: str = "composed"   # "composed" | "single"
         self.check_view: int = 0              # index into cross-check details
+        # Scope for stack edits: None = global .stack file, else a project name.
+        self.project: str | None = None
         self._load()
 
     @property
@@ -121,8 +123,37 @@ class TuiConfig:
 
     @property
     def stack(self) -> list[str]:
+        """Return the stack in the current scope (project or global)."""
+        if self.project:
+            from mlx_mtp import projects as _prj
+            cfg = _prj.read_config(self.project) or {}
+            return list(cfg.get("stack", []) or [])
         from mlx_mtp.context import get_stack
         return get_stack()
+
+    def _save_stack(self, new_stack: list[str]) -> None:
+        """Persist the stack to the current scope's backing store."""
+        if self.project:
+            from mlx_mtp import projects as _prj
+            cfg = _prj.read_config(self.project) or {}
+            cfg["stack"] = list(new_stack)
+            _prj.write_config(self.project, cfg)
+            return
+        from mlx_mtp.context import set_stack
+        set_stack(list(new_stack))
+
+    def cycle_project(self, direction: int = 1) -> None:
+        """Cycle scope: None (global) → each project alphabetically → None."""
+        from mlx_mtp import projects as _prj
+        names = _prj.list_projects()
+        scopes: list[str | None] = [None] + names  # type: ignore[list-item]
+        try:
+            idx = scopes.index(self.project)
+        except ValueError:
+            idx = 0
+        idx = (idx + direction) % len(scopes)
+        self.project = scopes[idx]
+        self.save()
 
     def _load(self) -> None:
         if self.PATH.exists():
@@ -130,28 +161,31 @@ class TuiConfig:
                 data = json.loads(self.PATH.read_text())
                 self.preview_mode = data.get("preview_mode", "composed")
                 self.check_view = int(data.get("check_view", 0))
+                proj = data.get("project")
+                self.project = proj if (isinstance(proj, str) and proj) else None
             except Exception:
                 pass
 
     def save(self) -> None:
         self.PATH.parent.mkdir(parents=True, exist_ok=True)
         self.PATH.write_text(json.dumps(
-            {"preview_mode": self.preview_mode, "check_view": self.check_view},
+            {"preview_mode": self.preview_mode, "check_view": self.check_view,
+             "project": self.project},
             indent=2,
         ))
 
     def toggle(self, name: str) -> None:
         """If in stack → remove; else → append."""
-        from mlx_mtp.context import get_stack, stack_add, stack_remove
-        if name in get_stack():
-            stack_remove(name)
+        st = self.stack
+        if name in st:
+            st = [n for n in st if n != name]
         else:
-            stack_add(name)
+            st.append(name)
+        self._save_stack(st)
 
     def reorder(self, name: str, delta: int) -> None:
-        """Move `name` up (delta<0) or down (delta>0) within the stack."""
-        from mlx_mtp.context import get_stack, set_stack
-        st = get_stack()
+        """Move `name` up (delta<0) or down (delta>0) within the current-scope stack."""
+        st = self.stack
         if name not in st:
             return
         i = st.index(name)
@@ -160,11 +194,10 @@ class TuiConfig:
             return
         st.pop(i)
         st.insert(j, name)
-        set_stack(st)
+        self._save_stack(st)
 
     def clear_stack(self) -> None:
-        from mlx_mtp.context import stack_clear
-        stack_clear()
+        self._save_stack([])
 
 
 # ── context discovery & reading ───────────────────────────────────────────────
@@ -1062,9 +1095,12 @@ def _draw_contexts(win, ctx_items: list[str], cfg: TuiConfig,
     if not focused:
         hint = "  [Tab] to focus"
     else:
-        hint = "  [space] add/remove  [j/k] reorder  [p] " + mode_lbl + "  [c] cross-check  [d] delete"
-    lbl = f"  CONTEXT STACK  ({len(stack)} / {len(ctx_items)}){hint}"
-    _safe_addstr(win, row, cx, lbl, _cp(_C_YELLOW) | curses.A_BOLD)
+        hint = ("  [space] add/remove  [j/k] reorder  [p] " + mode_lbl +
+                "  [c] check  [d] del  [P] scope")
+    scope = "global" if cfg.project is None else f"project:{cfg.project}"
+    lbl = f"  CONTEXT STACK  ({scope})  ({len(stack)} / {len(ctx_items)}){hint}"
+    scope_attr = _cp(_C_CYAN) | curses.A_BOLD if cfg.project else _cp(_C_YELLOW) | curses.A_BOLD
+    _safe_addstr(win, row, cx, lbl, scope_attr)
     row += 1
     _hline(win, row, cx, cw)
     row += 1
@@ -1452,10 +1488,17 @@ def run(interval: int = 2) -> None:
                             cfg.toggle(cur_name)  # same as remove for stack entries
                         break
 
-                    # p — cycle preview mode
-                    if ch in (ord("p"), ord("P")):
+                    # p — cycle preview mode (lowercase)
+                    if ch == ord("p"):
                         cfg.preview_mode = "single" if cfg.preview_mode == "composed" else "composed"
                         cfg.save()
+                        prev_scroll = 0
+                        break
+
+                    # P — cycle scope: global → each project alphabetically → global
+                    if ch == ord("P"):
+                        cfg.cycle_project(+1)
+                        # Reset cursor since the stack section contents may have shifted
                         prev_scroll = 0
                         break
 
