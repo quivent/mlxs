@@ -5952,13 +5952,29 @@ def _cmd_query(argv: list[str]) -> int:
 
 
 def _cmd_memory(argv: list[str]) -> int:
-    # Subcommand dispatch: `mlx memory health` / `mlx memory heal` / `mlx memory inspect`.
+    # Subcommand dispatch. Extended diagnostics live in mlx_mtp.memory_ext.
     if argv and argv[0] == "health":
         return _cmd_memory_health(argv[1:])
     if argv and argv[0] == "heal":
         return _cmd_memory_heal(argv[1:])
     if argv and argv[0] == "inspect":
         return _cmd_memory_inspect(argv[1:])
+    if argv and argv[0] in ("watch", "live", "diff", "pools", "kv", "guardian",
+                             "forecast", "drive", "leak", "wired"):
+        from mlx_mtp import memory_ext as _mx
+        handler = {
+            "watch":    _mx.cmd_watch,
+            "live":     _mx.cmd_live,
+            "diff":     _mx.cmd_diff,
+            "pools":    _mx.cmd_pools,
+            "kv":       _mx.cmd_kv,
+            "guardian": _mx.cmd_guardian,
+            "forecast": _mx.cmd_forecast,
+            "drive":    _mx.cmd_drive,
+            "leak":     _mx.cmd_leak,
+            "wired":    _mx.cmd_wired,
+        }[argv[0]]
+        return handler(argv[1:])
 
     ap = argparse.ArgumentParser(prog="mlx memory", description="Show memory usage")
     ap.add_argument("--width", type=int, default=50, help="Bar width in characters")
@@ -6061,10 +6077,23 @@ def _cmd_memory(argv: list[str]) -> int:
             print(f"    {_cyan(name.ljust(name_w))}  {_bold(f'{_gb(rss):5.1f} GB')}  {meta}")
 
     print()
-    print(_dim("  Subcommands:"))
-    print(f"    {_cyan('mlx memory health')}   {_dim('— check pressure, zombies, duplicate loads')}")
-    print(f"    {_cyan('mlx memory heal')}     {_dim('— stop zombies / stuck CLI / duplicate servers')}")
-    print(f"    {_cyan('mlx memory inspect')}  {_dim('— top python processes hiding in Other')}")
+    print(_dim("  Core:"))
+    print(f"    {_cyan('mlx memory health')}    {_dim('— pressure, zombies, duplicate loads')}")
+    print(f"    {_cyan('mlx memory heal')}      {_dim('— stop zombies / prune orphans / rebind drive')}")
+    print(f"    {_cyan('mlx memory inspect')}   {_dim('— top python processes hiding in Other')}")
+    print(_dim("  Time-series:"))
+    print(f"    {_cyan('mlx memory live')}      {_dim('— full-screen monitor: system + RSS + KV + threads + CPU')}")
+    print(f"    {_cyan('mlx memory watch')}     {_dim('— simpler RSS/wired/free tracker (supports --json)')}")
+    print(f"    {_cyan('mlx memory diff')}      {_dim('— snapshot/compare memory state over time (save|show|clear)')}")
+    print(f"    {_cyan('mlx memory leak')}      {_dim('— sample RSS over window; detect monotone growth')}")
+    print(f"    {_cyan('mlx memory wired')}     {_dim('— track Metal wired-memory growth (show|baseline|clear)')}")
+    print(_dim("  Pool-aware:"))
+    print(f"    {_cyan('mlx memory pools')}     {_dim('— audit registry for drift, orphans, dead sessions')}")
+    print(f"    {_cyan('mlx memory kv')}        {_dim('— reconcile /v1/cache/status with pool registry')}")
+    print(f"    {_cyan('mlx memory drive')}     {_dim('— drive mount + writability + affected pools')}")
+    print(f"    {_cyan('mlx memory forecast')}  {_dim('— predict impact of pool activate or serve launch')}")
+    print(_dim("  Guardian:"))
+    print(f"    {_cyan('mlx memory guardian')}  {_dim('— mem_guardian summary / start / stop / tail')}")
     return 0
 
 
@@ -6265,14 +6294,29 @@ def _cmd_memory_health(argv: list[str]) -> int:
 
 
 def _cmd_memory_heal(argv: list[str]) -> int:
-    """`mlx memory heal` — stop unhealthy/duplicate MLX servers."""
+    """`mlx memory heal` — stop unhealthy/duplicate servers; prune orphan pool
+    files; rebind registry entries when drive is unmounted."""
     ap = argparse.ArgumentParser(prog="mlx memory heal",
-                                 description="Stop zombie or duplicate MLX servers to free memory")
+                                 description="Stop zombie or duplicate MLX servers; clean up pool state")
     ap.add_argument("--all", action="store_true",
                     help="also stop healthy servers (aggressive; frees all MLX memory)")
     ap.add_argument("-9", "--kill", action="store_true", help="SIGKILL instead of SIGTERM")
     ap.add_argument("--dry", action="store_true", help="show what would be stopped without acting")
+    ap.add_argument("--prune-orphans", action="store_true",
+                    help="delete safetensors in pool dirs with no registry entry")
+    ap.add_argument("--rebind-drive", action="store_true",
+                    help="rewrite registry drive_path entries to home fallback when drive is unmounted")
     args = ap.parse_args(argv)
+
+    # Pool-maintenance modes short-circuit the server-stop path.
+    if args.prune_orphans or args.rebind_drive:
+        from mlx_mtp import memory_ext as _mx
+        rc = 0
+        if args.prune_orphans:
+            rc |= _mx.heal_prune_orphans(dry=args.dry)
+        if args.rebind_drive:
+            rc |= _mx.heal_rebind_drive(dry=args.dry)
+        return rc
 
     audit = _audit_servers()
     if not audit:
@@ -9711,6 +9755,379 @@ def _cmd_train_router(argv: list[str]) -> int:
     return _cmd_train(argv)
 
 
+# ─────────────────────────── mlx use — contextual next steps ────────────────
+# Reads current state (servers, pools, projects, sessions) and shows 5–15
+# tailored next-step commands. Complements `mlx paths` (task wizards).
+
+def _cmd_use(argv: list[str]) -> int:
+    """Show what to do right now based on current state."""
+    import datetime as _dt
+    from mlx_mtp import pools as _pools_mod, projects as _prj_mod
+    from mlx_mtp import context as _ctx_mod
+
+    servers = [s for s in _find_servers() if s.get("kind") == "serve"]
+    pools = _pools_mod.list_pools()
+    pool_cfgs = {n: (_pools_mod.read(n) or {}) for n in pools}
+    projects = _prj_mod.list_projects()
+    stack = _ctx_mod.get_stack()
+
+    activated = sorted(
+        ((n, c.get("last_activated_at") or 0) for n, c in pool_cfgs.items()
+         if c.get("last_activated_at")),
+        key=lambda t: t[1], reverse=True,
+    )
+    recent_sessions: list[tuple[str, float]] = []
+    try:
+        for p in _SESSIONS_DIR.glob("*.json"):
+            if p.name.startswith("."):
+                continue
+            recent_sessions.append((p.stem, p.stat().st_mtime))
+        recent_sessions.sort(key=lambda t: t[1], reverse=True)
+    except OSError:
+        pass
+
+    items: list[tuple[str, str]] = []
+
+    if not servers:
+        items.append((
+            "Start your server (no serve process running right now)",
+            "mlx ensure-server --model llama --socratic",
+        ))
+
+    if activated:
+        top_pool = activated[0][0]
+        last = _dt.datetime.fromtimestamp(activated[0][1]).strftime("%Y-%m-%d %H:%M")
+        items.append((
+            f"Resume your most recently active pool ({top_pool}, last used {last})",
+            f"mlx discourse start --pool {top_pool} --chat",
+        ))
+
+    if recent_sessions:
+        top_sess, mt = recent_sessions[0]
+        when = _dt.datetime.fromtimestamp(mt).strftime("%Y-%m-%d %H:%M")
+        items.append((
+            f"Continue chat in session {top_sess} (last modified {when})",
+            f"mlx chat --session {top_sess} --port 8082",
+        ))
+
+    for proj in projects[:2]:
+        items.append((f"Resume project {proj}", f"mlx project resume {proj}"))
+
+    items.append((
+        "Start a new discourse session on a fresh pool",
+        "mlx discourse start --pool NEW-NAME --new --chat",
+    ))
+    if servers:
+        port = servers[0].get("port", "8082")
+        items.append((
+            "Fan out prompts in parallel against the oracle",
+            f"mlx swarm --port {port} --file prompts.txt --workers 1",
+        ))
+
+    items.append(("See what's running + memory pressure", "mlx status && mlx memory"))
+    items.append(("See your pools (hot / cold / size on drive)", "mlx pool list"))
+    if stack:
+        items.append((
+            f"Inspect current context stack ({len(stack)} blocks)",
+            "mlx context stack",
+        ))
+    else:
+        items.append((
+            "Compose a context stack (architecture, personas, etc.)",
+            "mlx context list && mlx context stack add llama-local",
+        ))
+    items.append(("Open the live dashboard", "mlx tui"))
+
+    items.append(("Browse task-named workflows (wizards)", "mlx paths"))
+    items.append(("Read the quickstart", "mlx docs quickstart"))
+    items.append(("Read the full discourse-loop walkthrough", "mlx docs discourse-loop"))
+
+    print(_bold(_yellow("mlx use")) + _dim(" — contextual next steps\n"))
+    for i, (why, cmd) in enumerate(items, 1):
+        print(f"  {_cyan(f'{i:>2}.')}  {why}")
+        print(f"       {_green(cmd)}")
+        print()
+    print(_dim("  Human-named task menu: mlx paths"))
+    return 0
+
+
+# ─────────────────────────── mlx paths — task wizards ────────────────────────
+
+def _paths_ask(prompt: str, default: str = "") -> str:
+    hint = f" [{default}]" if default else ""
+    try:
+        val = input(f"  {prompt}{hint}: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        raise SystemExit(130)
+    return val if val else default
+
+
+def _paths_confirm(prompt: str = "Execute?") -> bool:
+    try:
+        val = input(f"  {prompt} [Y/n]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return val in ("", "y", "yes")
+
+
+def _paths_run_cmd_seq(cmds: list[list[str]]) -> int:
+    for argv in cmds:
+        if not argv:
+            continue
+        sub = argv[0]
+        fn = _COMMANDS.get(sub)
+        if fn is None:
+            print(_red(f"  unknown subcommand: {sub}"), file=sys.stderr)
+            return 1
+        rc = fn(argv[1:])
+        if rc not in (0, None):
+            return rc
+    return 0
+
+
+def _paths_task_new_project() -> int:
+    print(_bold("── Set up a new project ──"))
+    print(_dim("  A project ties a model + context stack + KV pool together."))
+    print(_dim("  `mlx project resume <name>` reapplies stack and activates the pool."))
+    print()
+    name = _paths_ask("Project name")
+    if not name:
+        print(_red("  project name required"))
+        return 2
+    model = _paths_ask("Model alias/path", "llama")
+    stack_s = _paths_ask("Context stack (comma-separated)", "llama-local")
+    pool = _paths_ask("Pool name", f"{name}-kv")
+    print()
+    print(_dim("  fine print:"))
+    cmd1 = ["project", "new", name, "--model", model, "--stack", stack_s, "--pool", pool]
+    cmd2 = ["pool", "new", pool, "--kind", "training", "--model", model, "--project", name]
+    print(f"    {_green('mlx ' + ' '.join(cmd1))}")
+    print(f"    {_green('mlx ' + ' '.join(cmd2))}")
+    print()
+    if not _paths_confirm():
+        print(_dim("  cancelled"))
+        return 0
+    return _paths_run_cmd_seq([cmd1, cmd2])
+
+
+def _paths_task_discourse_new() -> int:
+    print(_bold("── Start a new discourse session ──"))
+    print(_dim("  Creates a pool (if --new) and drops you into chat against shape-b."))
+    print()
+    pool = _paths_ask("Pool name")
+    if not pool:
+        print(_red("  pool name required"))
+        return 2
+    model = _paths_ask("Model", "llama")
+    kind = _paths_ask("Kind (training/oracle/project/ad-hoc)", "training")
+    print()
+    cmd = ["discourse", "start", "--pool", pool, "--new",
+           "--kind", kind, "--model", model, "--chat"]
+    print(_dim("  fine print:"))
+    print(f"    {_green('mlx ' + ' '.join(cmd))}")
+    print()
+    if not _paths_confirm():
+        print(_dim("  cancelled"))
+        return 0
+    return _paths_run_cmd_seq([cmd])
+
+
+def _paths_task_discourse_resume() -> int:
+    print(_bold("── Resume a discourse session ──"))
+    print()
+    from mlx_mtp import pools as _pools_mod
+    names = _pools_mod.list_pools()
+    if not names:
+        print(_dim("  no pools exist — use 'Start a new discourse session' first"))
+        return 0
+    print(_dim("  available pools:"))
+    import datetime as _dt
+    for n in names:
+        cfg = _pools_mod.read(n) or {}
+        last = cfg.get("last_activated_at") or cfg.get("last_saved_at") or 0
+        when = _dt.datetime.fromtimestamp(last).strftime("%Y-%m-%d %H:%M") if last else "never"
+        kind = cfg.get("kind", "?")
+        print(f"    {_cyan(n)}  {_dim(f'({kind}, last {when})')}")
+    print()
+    pool = _paths_ask("Pool to resume", names[0])
+    open_chat = _paths_confirm("Open chat after activation?")
+    cmd = ["discourse", "start", "--pool", pool]
+    if open_chat:
+        cmd.append("--chat")
+    print()
+    print(_dim("  fine print:"))
+    print(f"    {_green('mlx ' + ' '.join(cmd))}")
+    if not _paths_confirm():
+        print(_dim("  cancelled"))
+        return 0
+    return _paths_run_cmd_seq([cmd])
+
+
+def _paths_task_park_pool() -> int:
+    print(_bold("── Save + park a pool (free memory) ──"))
+    print(_dim("  Saves the pool's KV to drive, then evicts from LRU."))
+    print()
+    from mlx_mtp import pools as _pools_mod
+    names = _pools_mod.list_pools()
+    if not names:
+        print(_dim("  no pools registered"))
+        return 0
+    pool = _paths_ask("Pool to park", names[0])
+    cmd = ["pool", "park", pool]
+    print()
+    print(_dim("  fine print:"))
+    print(f"    {_green('mlx ' + ' '.join(cmd))}")
+    if not _paths_confirm():
+        print(_dim("  cancelled"))
+        return 0
+    return _paths_run_cmd_seq([cmd])
+
+
+def _paths_task_swarm() -> int:
+    print(_bold("── Run many prompts in parallel (swarm) ──"))
+    print(_dim("  Reads prompts one-per-line from a file; fans out to the oracle."))
+    print()
+    prompts_file = _paths_ask("Prompts file")
+    if not prompts_file:
+        print(_red("  prompts file required"))
+        return 2
+    workers = _paths_ask("Worker count (1 is safe; higher risks connection resets)", "1")
+    max_tokens = _paths_ask("Max tokens per response", "256")
+    pool = _paths_ask("Pool to share as prefix (blank = no shared prefix)", "")
+    output = _paths_ask("Output JSONL path (blank = stdout)", "")
+    cmd = ["swarm", "--file", prompts_file, "--workers", workers, "--max-tokens", max_tokens]
+    if pool:
+        cmd += ["--pool", pool]
+    if output:
+        cmd += ["--output", output]
+    print()
+    print(_dim("  fine print:"))
+    print(f"    {_green('mlx ' + ' '.join(cmd))}")
+    if not _paths_confirm():
+        print(_dim("  cancelled"))
+        return 0
+    return _paths_run_cmd_seq([cmd])
+
+
+def _paths_task_add_context() -> int:
+    print(_bold("── Add a context block ──"))
+    print(_dim("  Creates a new markdown block in ~/.mlx/mind/contexts/ and opens $EDITOR."))
+    print()
+    name = _paths_ask("Context name (slug)")
+    if not name:
+        print(_red("  name required"))
+        return 2
+    cmd = ["context", "add", name]
+    print()
+    print(_dim("  fine print:"))
+    print(f"    {_green('mlx ' + ' '.join(cmd))}")
+    if not _paths_confirm():
+        print(_dim("  cancelled"))
+        return 0
+    return _paths_run_cmd_seq([cmd])
+
+
+def _paths_task_inspect() -> int:
+    print(_bold("── Inspect everything right now ──"))
+    print()
+    _paths_run_cmd_seq([["status"], ["pool", "list"], ["context", "stack"], ["memory"]])
+    return 0
+
+
+def _paths_task_read_docs() -> int:
+    print(_bold("── Show me the docs ──"))
+    print()
+    docs = [
+        ("quickstart",     "Get productive in 5 minutes"),
+        ("discourse-loop", "Full walkthrough of the discourse workflow"),
+        ("pools",          "Pool architecture + lifecycle"),
+        ("tui-guide",      "TUI keybindings + panels"),
+        ("mlx_mtp",        "Top-level project doc"),
+    ]
+    for i, (n, desc) in enumerate(docs, 1):
+        print(f"    {_cyan(f'{i}.')}  {n}   {_dim(desc)}")
+    print()
+    sel = _paths_ask("Pick a doc (number, name, or blank to skip)", "quickstart")
+    if not sel:
+        return 0
+    if sel.isdigit():
+        idx = int(sel) - 1
+        if 0 <= idx < len(docs):
+            sel = docs[idx][0]
+        else:
+            print(_red("  out of range"))
+            return 1
+    return _paths_run_cmd_seq([["docs", sel]])
+
+
+_PATHS_TASKS = [
+    ("Start a new discourse session",                _paths_task_discourse_new),
+    ("Resume a discourse session",                   _paths_task_discourse_resume),
+    ("Set up a new project",                         _paths_task_new_project),
+    ("Save + park a pool (free memory)",             _paths_task_park_pool),
+    ("Run many prompts in parallel (swarm)",         _paths_task_swarm),
+    ("Add a context block",                          _paths_task_add_context),
+    ("Inspect everything right now",                 _paths_task_inspect),
+    ("Show me the docs",                             _paths_task_read_docs),
+]
+
+
+def _cmd_paths(argv: list[str]) -> int:
+    """Human-named task menu. Pick a number; wizard walks you through."""
+    if argv and argv[0] in ("-h", "--help"):
+        print(_bold(_yellow("mlx paths")) + _dim(" — human-named task wizards"))
+        print()
+        for i, (label, _fn) in enumerate(_PATHS_TASKS, 1):
+            print(f"    {_cyan(f'{i:>2}.')}  {label}")
+        print()
+        print(_dim("  Interactive menu:  mlx paths"))
+        print(_dim("  Jump to task N:    mlx paths N  (or a substring of the name)"))
+        return 0
+
+    direct: int | None = None
+    if argv:
+        try:
+            direct = int(argv[0])
+        except ValueError:
+            needle = argv[0].lower()
+            for i, (label, _fn) in enumerate(_PATHS_TASKS, 1):
+                if needle in label.lower():
+                    direct = i
+                    break
+    if direct and 1 <= direct <= len(_PATHS_TASKS):
+        return _PATHS_TASKS[direct - 1][1]()
+
+    print(_bold(_yellow("mlx paths")) + _dim(" — pick a task (number or partial name), 'q' to quit\n"))
+    for i, (label, _fn) in enumerate(_PATHS_TASKS, 1):
+        print(f"    {_cyan(f'{i:>2}.')}  {label}")
+    print()
+    try:
+        sel = input("  > ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return 0
+    if not sel or sel.lower() in ("q", "quit", "exit"):
+        return 0
+    try:
+        n = int(sel)
+    except ValueError:
+        n = 0
+        for i, (label, _fn) in enumerate(_PATHS_TASKS, 1):
+            if sel.lower() in label.lower():
+                n = i
+                break
+        if not n:
+            print(_red(f"  no task matched: {sel!r}"))
+            return 1
+    if not (1 <= n <= len(_PATHS_TASKS)):
+        print(_red(f"  pick 1–{len(_PATHS_TASKS)}"))
+        return 1
+    print()
+    return _PATHS_TASKS[n - 1][1]()
+
+
 _COMMANDS = {
     "serve": _cmd_serve,
     "profiles": _cmd_profiles,
@@ -9763,6 +10180,10 @@ _COMMANDS = {
     "projects":       _cmd_project,   # alias
     "pool":           _cmd_pool,
     "pools":          _cmd_pool,      # alias
+    # Guides — answer "what do I do now?"
+    "use":            _cmd_use,       # state-aware contextual suggestions
+    "work":           _cmd_use,       # alias
+    "paths":          _cmd_paths,     # human-named task wizards
 }
 
 
@@ -9785,7 +10206,7 @@ _SUBCOMMAND_GROUPS = [
         ("profiles",      "List serve profiles (bundled flag sets; use with mlx serve --profile <name>)"),
         ("context",       "Manage context blocks injected into chat (mlx context list|add|default)"),
         ("precontext",    "Always-on system prefix injected before every session (mlx precontext edit)"),
-        ("memory",        "Show memory usage (mlx memory health | heal for checks & cleanup)"),
+        ("memory",        "Memory diagnostics: health | heal | watch | diff | leak | wired | pools | kv | drive | guardian | forecast"),
         ("capacity",      "Context window capacity: token limits, KV memory, per-server fit (mlx capacity)"),
         ("remote",        "Register remote servers (mlx remote add <alias> <url>)"),
         ("tunnel",        "Expose servers publicly via cloudflare or ngrok (mlx tunnel start <alias>)"),
@@ -9818,6 +10239,11 @@ _SUBCOMMAND_GROUPS = [
         ("discourse",     "Conversation lifecycle on top of a pool (start/stop/status)"),
         ("swarm",         "Fan-out parallel queries; --pool NAME rides a pool's prefix for LRU cache-sharing"),
         ("project",       "Project registry — name → model + context stack + pool linkage"),
+    ]),
+    ("Guides (friendly entry points)", [
+        ("use",           "Contextual next steps based on current state (alias: work)"),
+        ("paths",         "Human-named task wizards (Set up a new project, Resume, Swarm, …)"),
+        ("docs",          "Render the mlx_mtp documentation"),
     ]),
 ]
 
@@ -9904,6 +10330,11 @@ def _print_top_help() -> None:
         print(f"  {_green(flag.ljust(width))}   {desc}")
     print()
     print(_dim("Try: ") + "  ".join(_blue(c) for c in _COMMON_INVOCATIONS))
+    print()
+    print(_bold(_yellow("→ Not sure what to do?")))
+    print(f"  {_green('mlx use')}    {_dim('contextual next steps based on what is running now')}")
+    print(f"  {_green('mlx paths')}  {_dim('human-named task wizards (Start a discourse, Set up a project, …)')}")
+    print(f"  {_green('mlx docs quickstart')}   {_dim('5-minute walkthrough')}")
 
 
 def main(argv: list[str] | None = None) -> int:
