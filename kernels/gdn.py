@@ -1188,6 +1188,14 @@ def patch_model(model):
     else:
         raise ValueError("Cannot find model layers to patch")
 
+    # Gate: patching assumes a GDN hybrid architecture (DeltaNet+attention with
+    # ssm_idx/fa_idx on text_model). For pure attention models (Llama, Mistral,
+    # stock Qwen3), skip entirely — the patched forward would AttributeError.
+    has_linear = any(getattr(l, 'is_linear', False) for l in layers)
+    has_hybrid_attrs = hasattr(text_model, 'ssm_idx') and hasattr(text_model, 'fa_idx')
+    if not (has_linear and has_hybrid_attrs):
+        return model
+
     patched = 0
     compiled = 0
     attn_compiled = 0

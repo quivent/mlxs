@@ -104,32 +104,67 @@ def _mlx(*args: str) -> list[str]:
 # ── config ─────────────────────────────────────────────────────────────────────
 
 class TuiConfig:
+    """Shared config. The stack is the source of truth — persisted to
+    the same `.stack` file the CLI reads, so edits in either surface propagate."""
     PATH = Path.home() / ".mlx" / "mind" / "tui.json"
 
     def __init__(self) -> None:
-        self.selected_contexts: set[str] = set()
+        # View preferences (panel-local)
+        self.preview_mode: str = "composed"   # "composed" | "single"
+        self.check_view: int = 0              # index into cross-check details
         self._load()
+
+    @property
+    def selected_contexts(self) -> set[str]:
+        """Backwards-compat: set of names currently in the stack."""
+        return set(self.stack)
+
+    @property
+    def stack(self) -> list[str]:
+        from mlx_mtp.context import get_stack
+        return get_stack()
 
     def _load(self) -> None:
         if self.PATH.exists():
             try:
                 data = json.loads(self.PATH.read_text())
-                self.selected_contexts = set(data.get("selected_contexts", []))
+                self.preview_mode = data.get("preview_mode", "composed")
+                self.check_view = int(data.get("check_view", 0))
             except Exception:
                 pass
 
     def save(self) -> None:
         self.PATH.parent.mkdir(parents=True, exist_ok=True)
         self.PATH.write_text(json.dumps(
-            {"selected_contexts": sorted(self.selected_contexts)}, indent=2
+            {"preview_mode": self.preview_mode, "check_view": self.check_view},
+            indent=2,
         ))
 
     def toggle(self, name: str) -> None:
-        if name in self.selected_contexts:
-            self.selected_contexts.discard(name)
+        """If in stack → remove; else → append."""
+        from mlx_mtp.context import get_stack, stack_add, stack_remove
+        if name in get_stack():
+            stack_remove(name)
         else:
-            self.selected_contexts.add(name)
-        self.save()
+            stack_add(name)
+
+    def reorder(self, name: str, delta: int) -> None:
+        """Move `name` up (delta<0) or down (delta>0) within the stack."""
+        from mlx_mtp.context import get_stack, set_stack
+        st = get_stack()
+        if name not in st:
+            return
+        i = st.index(name)
+        j = max(0, min(len(st) - 1, i + delta))
+        if i == j:
+            return
+        st.pop(i)
+        st.insert(j, name)
+        set_stack(st)
+
+    def clear_stack(self) -> None:
+        from mlx_mtp.context import stack_clear
+        stack_clear()
 
 
 # ── context discovery & reading ───────────────────────────────────────────────
@@ -160,8 +195,199 @@ def _wrap_lines(lines: list[str], width: int) -> list[str]:
 
 
 def _build_system_prompt(names: list[str]) -> str:
-    parts = ["\n".join(_read_context_content(n)) for n in names]
+    """Composed stack body, frontmatter stripped, in order."""
+    from mlx_mtp.context import read_body
+    parts: list[str] = []
+    for n in names:
+        body = read_body(n)
+        if body is not None:
+            parts.append(body)
     return "\n\n---\n\n".join(parts)
+
+
+# ── cross-checks ───────────────────────────────────────────────────────────────
+# Each cross-check returns a small dict: {ok, summary, details (list[str])}.
+# The TUI renders a one-line status and can expand into `details`.
+
+_BUDGET_THRESHOLDS = [(0.10, "green"), (0.25, "green"),
+                      (0.50, "yellow"), (1.00, "red")]
+# Max ctx we assume when scoring the budget (Llama 3.3 70B default).
+_BUDGET_WINDOW = 131072
+
+
+def _cc_budget(stack: list[str]) -> dict:
+    from mlx_mtp.context import read_meta
+    total = 0
+    rows: list[str] = []
+    for n in stack:
+        m = read_meta(n)
+        t = int(m.get("tokens", 0) or 0)
+        total += t
+        rows.append(f"{n:36s}  {t:>7,} tok")
+    pct = total / _BUDGET_WINDOW
+    color = "green" if pct < 0.10 else ("green" if pct < 0.25 else ("yellow" if pct < 0.50 else "red"))
+    summary = f"{total:,} tok  /  {_BUDGET_WINDOW:,}  ({pct * 100:.1f}% of window)"
+    rows.append(f"{'TOTAL':36s}  {total:>7,} tok   [{summary}]")
+    return {"ok": pct < 0.50, "summary": summary, "color": color, "details": rows}
+
+
+def _cc_frontmatter(stack: list[str]) -> dict:
+    from mlx_mtp.context import read_meta
+    required = ("name", "title", "tokens", "description")
+    missing: list[str] = []
+    for n in stack:
+        m = read_meta(n)
+        if not m:
+            missing.append(f"{n}: (unreadable)")
+            continue
+        gaps = [k for k in required if not m.get(k) and m.get(k) != 0]
+        if gaps:
+            missing.append(f"{n}: missing {', '.join(gaps)}")
+    return {
+        "ok": not missing,
+        "summary": "all entries valid" if not missing else f"{len(missing)} entries have gaps",
+        "color": "green" if not missing else "yellow",
+        "details": missing or ["(all frontmatter fields present)"],
+    }
+
+
+def _cc_stale_sources(stack: list[str]) -> dict:
+    from mlx_mtp.context import read_meta, resolve_context_source
+    stale: list[str] = []
+    for n in stack:
+        m = read_meta(n)
+        src_rel = m.get("source")
+        if not src_rel:
+            continue
+        local = resolve_context_source(n)
+        src_abs = Path.home() / src_rel if not str(src_rel).startswith("/") else Path(str(src_rel))
+        if not src_abs.exists() or local is None or not local.exists():
+            continue
+        try:
+            if src_abs.stat().st_mtime > local.stat().st_mtime + 1:
+                stale.append(f"{n}: source mtime newer than local copy (source drift)")
+        except OSError:
+            pass
+    return {
+        "ok": not stale,
+        "summary": "no source drift" if not stale else f"{len(stale)} entries have drifted sources",
+        "color": "green" if not stale else "yellow",
+        "details": stale or ["(local copies match upstream sources)"],
+    }
+
+
+def _cc_duplicates(stack: list[str]) -> dict:
+    """Blocks whose descriptions or titles substring-overlap substantially."""
+    from mlx_mtp.context import read_meta
+    metas = {n: read_meta(n) for n in stack}
+    dups: list[str] = []
+    names = list(stack)
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            a, b = names[i], names[j]
+            da = str(metas[a].get("description", ""))[:80].lower()
+            db = str(metas[b].get("description", ""))[:80].lower()
+            if not da or not db:
+                continue
+            # Naive substring overlap — cheap but catches obvious duplicates.
+            short = da if len(da) < len(db) else db
+            long = db if short is da else da
+            if len(short) >= 25 and short in long:
+                dups.append(f"{a} ↔ {b}: description substring match")
+    return {
+        "ok": not dups,
+        "summary": "no duplicates" if not dups else f"{len(dups)} potential duplicate pair(s)",
+        "color": "green" if not dups else "yellow",
+        "details": dups or ["(descriptions pairwise distinct)"],
+    }
+
+
+def _cc_order(stack: list[str]) -> dict:
+    """Heuristic: behavioral/doctrine blocks should come last so they bind most recently."""
+    from mlx_mtp.context import read_meta
+    metas = {n: read_meta(n) for n in stack}
+    issues: list[str] = []
+    behavioral_indices: list[tuple[int, str]] = []
+    non_behavioral_indices: list[tuple[int, str]] = []
+    for i, n in enumerate(stack):
+        tags = metas[n].get("tags", []) or []
+        if isinstance(tags, str):
+            tags = [tags]
+        if any(t in ("behavior", "doctrine", "protocol") for t in tags):
+            behavioral_indices.append((i, n))
+        else:
+            non_behavioral_indices.append((i, n))
+    # Flag any behavioral entry that sits before a non-behavioral one.
+    for bi, bn in behavioral_indices:
+        later_non_behavioral = [n for (i, n) in non_behavioral_indices if i > bi]
+        if later_non_behavioral:
+            issues.append(f"{bn} (behavioral) precedes {later_non_behavioral[0]}")
+    return {
+        "ok": not issues,
+        "summary": "behavioral-last ordering OK" if not issues else f"{len(issues)} behavioral blocks too early",
+        "color": "green" if not issues else "yellow",
+        "details": issues or ["(behavioral blocks bind last — recommended order)"],
+    }
+
+
+def _cc_redundancy(stack: list[str]) -> dict:
+    """Catch identical paragraphs across stacked entries (copy-paste import drift)."""
+    from mlx_mtp.context import read_body
+    seen: dict[str, str] = {}
+    hits: list[str] = []
+    for n in stack:
+        body = read_body(n) or ""
+        for para in (p.strip() for p in body.split("\n\n") if len(p.strip()) >= 80):
+            fp = para[:120]
+            if fp in seen and seen[fp] != n:
+                hits.append(f"{seen[fp]} ↔ {n}: shared paragraph …{para[:50]}…")
+            else:
+                seen[fp] = n
+    # Dedup messages
+    hits = sorted(set(hits))[:6]
+    return {
+        "ok": not hits,
+        "summary": "no paragraph-level redundancy" if not hits else f"{len(hits)} shared paragraph(s)",
+        "color": "green" if not hits else "yellow",
+        "details": hits or ["(no paragraphs repeat across entries)"],
+    }
+
+
+def _cc_tag_conflicts(stack: list[str]) -> dict:
+    """Cheap v1: warn on combinations known to produce contradictory steering."""
+    from mlx_mtp.context import read_meta
+    by_tag: dict[str, list[str]] = {}
+    for n in stack:
+        tags = read_meta(n).get("tags", []) or []
+        if isinstance(tags, str):
+            tags = [tags]
+        for t in tags:
+            by_tag.setdefault(t, []).append(n)
+    # Known contradictions (extend as patterns emerge)
+    conflicts: list[str] = []
+    if "concision" in " ".join(by_tag.keys()) and "verbose" in " ".join(by_tag.keys()):
+        conflicts.append(f"concision vs verbose tags present: {by_tag.get('concision', [])} vs {by_tag.get('verbose', [])}")
+    # Multiple behavioral rulesets
+    behavioral_names = sorted({n for tag in ("behavior", "doctrine", "protocol") for n in by_tag.get(tag, [])})
+    if len(behavioral_names) > 2:
+        conflicts.append(f"{len(behavioral_names)} behavioral blocks may compete: {', '.join(behavioral_names)}")
+    return {
+        "ok": not conflicts,
+        "summary": "no tag conflicts" if not conflicts else f"{len(conflicts)} tag conflict(s)",
+        "color": "green" if not conflicts else "yellow",
+        "details": conflicts or ["(tag set internally consistent)"],
+    }
+
+
+_CROSS_CHECKS: list[tuple[str, callable]] = [  # type: ignore[type-arg]
+    ("budget",       _cc_budget),
+    ("frontmatter",  _cc_frontmatter),
+    ("stale-source", _cc_stale_sources),
+    ("duplicates",   _cc_duplicates),
+    ("ordering",     _cc_order),
+    ("redundancy",   _cc_redundancy),
+    ("tag-conflict", _cc_tag_conflicts),
+]
 
 
 # ── server data ────────────────────────────────────────────────────────────────
@@ -783,15 +1009,61 @@ def _draw_tasks(win, snap: Snapshot, row: int, cx: int, cw: int) -> int:
     return row + 1
 
 
+def _ctx_nav_items(ctx_items: list[str], stack: list[str]) -> list[tuple[str, object]]:
+    """Return the flat renderable list navigable by the cursor.
+
+    Each entry is one of:
+      ("hdr",   label)                       — non-selectable section header
+      ("stack", (name, position_0_based))    — selectable stack row
+      ("avail", name)                        — selectable available row
+    """
+    items: list[tuple[str, object]] = [("hdr", f"STACK  ({len(stack)})")]
+    for i, n in enumerate(stack):
+        items.append(("stack", (n, i)))
+    avail = [n for n in ctx_items if n not in stack]
+    items.append(("hdr", f"AVAILABLE  ({len(avail)})"))
+    for n in avail:
+        items.append(("avail", n))
+    return items
+
+
+def _ctx_selectables(items: list[tuple[str, object]]) -> list[int]:
+    """Indices in `items` that the cursor can land on."""
+    return [i for i, (k, _) in enumerate(items) if k in ("stack", "avail")]
+
+
+def _ctx_name_at(items: list[tuple[str, object]], idx: int) -> str | None:
+    if not (0 <= idx < len(items)):
+        return None
+    kind, payload = items[idx]
+    if kind == "stack":
+        return payload[0]  # type: ignore[index]
+    if kind == "avail":
+        return payload  # type: ignore[return-value]
+    return None
+
+
 def _draw_contexts(win, ctx_items: list[str], cfg: TuiConfig,
                    focused: bool, ctx_idx: int, ctx_scroll: int,
                    prev_scroll: int, row: int, cx: int, cw: int) -> int:
-    """Checkbox list on left, live content preview on right."""
+    """Stack editor with cross-check panel.
+
+    Left column:  STACK (ordered, numbered) + AVAILABLE (alphabetical).
+    Right column: composed-stack preview OR cross-check summary (toggled with `p`).
+    """
+    from mlx_mtp.context import get_stack, read_meta
     max_y, _ = win.getmaxyx()
 
-    n_sel = len(cfg.selected_contexts)
-    hint  = "  [Tab] to focus" if not focused else "  [SPACE] toggle  [⏎] chat  [PgUp/Dn] preview"
-    lbl   = f"  CONTEXTS  ({n_sel} selected){hint}"
+    stack = get_stack()
+    items = _ctx_nav_items(ctx_items, stack)
+    selectables = _ctx_selectables(items)
+
+    mode_lbl = "preview" if cfg.preview_mode == "composed" else "block"
+    if not focused:
+        hint = "  [Tab] to focus"
+    else:
+        hint = "  [space] add/remove  [j/k] reorder  [p] " + mode_lbl + "  [c] cross-check  [d] delete"
+    lbl = f"  CONTEXT STACK  ({len(stack)} / {len(ctx_items)}){hint}"
     _safe_addstr(win, row, cx, lbl, _cp(_C_YELLOW) | curses.A_BOLD)
     row += 1
     _hline(win, row, cx, cw)
@@ -801,20 +1073,30 @@ def _draw_contexts(win, ctx_items: list[str], cfg: TuiConfig,
         _safe_addstr(win, row, cx + 4, "no contexts found", _cp(_C_DIM))
         return row + 2
 
-    list_w    = min(28, max(16, cw // 3))
-    sep_x     = cx + list_w
-    prev_x    = sep_x + 1
-    prev_w    = max(8, cw - list_w - 2)
+    list_w     = min(36, max(20, cw // 3))
+    sep_x      = cx + list_w
+    right_x    = sep_x + 1
+    right_w    = max(10, cw - list_w - 2)
     body_start = row
 
-    # ── checkbox list ─────────────────────────────────────────────────────────
-    for i, name in enumerate(ctx_items[ctx_scroll:]):
-        r = row + i
-        if r >= max_y - 1:
+    # Clamp ctx_idx to a valid selectable; normalise scroll.
+    if selectables:
+        if ctx_idx not in selectables:
+            ctx_idx = selectables[0]
+        if ctx_idx < ctx_scroll:
+            ctx_scroll = ctx_idx
+        vis_rows = max(1, max_y - body_start - 1)
+        if ctx_idx - ctx_scroll >= vis_rows:
+            ctx_scroll = ctx_idx - vis_rows + 1
+
+    # ── left column: stack + available ───────────────────────────────────────
+    for offset in range(max_y - body_start - 1):
+        idx = ctx_scroll + offset
+        r = body_start + offset
+        if idx >= len(items):
             break
-        abs_i   = i + ctx_scroll
-        checked = name in cfg.selected_contexts
-        is_cur  = (abs_i == ctx_idx)
+        kind, payload = items[idx]
+        is_cur = (idx == ctx_idx) and kind in ("stack", "avail")
 
         if is_cur and focused:
             row_attr = _cp(_C_SEL) | curses.A_BOLD
@@ -824,10 +1106,19 @@ def _draw_contexts(win, ctx_items: list[str], cfg: TuiConfig,
             row_attr = 0
 
         _safe_addstr(win, r, cx, " " * list_w, row_attr)
-        box      = "[x]" if checked else "[ ]"
-        box_attr = (_cp(_C_CHECK) | curses.A_BOLD) if (checked and not is_cur) else row_attr
-        _safe_addstr(win, r, cx + 1, box,  box_attr)
-        _safe_addstr(win, r, cx + 5, name[:list_w - 6], row_attr)
+
+        if kind == "hdr":
+            _safe_addstr(win, r, cx + 1, str(payload)[:list_w - 2],
+                         _cp(_C_HDR_SEC) | curses.A_BOLD)
+        elif kind == "stack":
+            name, pos = payload  # type: ignore[assignment]
+            num = f"{pos + 1:>2}."
+            _safe_addstr(win, r, cx + 1, num, _cp(_C_CHECK) | curses.A_BOLD if not is_cur else row_attr)
+            _safe_addstr(win, r, cx + 5, name[:list_w - 6], row_attr)
+        else:  # avail
+            name = payload  # type: ignore[assignment]
+            _safe_addstr(win, r, cx + 3, "·", _cp(_C_DIM) if not is_cur else row_attr)
+            _safe_addstr(win, r, cx + 5, name[:list_w - 6], row_attr)
 
     # ── vertical separator ────────────────────────────────────────────────────
     for r in range(body_start, max_y - 1):
@@ -836,45 +1127,116 @@ def _draw_contexts(win, ctx_items: list[str], cfg: TuiConfig,
         except curses.error:
             pass
 
-    # ── preview pane ──────────────────────────────────────────────────────────
-    if ctx_items and 0 <= ctx_idx < len(ctx_items):
-        cur_name = ctx_items[ctx_idx]
-        raw      = _read_context_content(cur_name)
-        wrapped  = _wrap_lines(raw, prev_w)
-
-        is_checked = cur_name in cfg.selected_contexts
-        mark       = " [✓]" if is_checked else ""
-        ph         = f" {cur_name}{mark} "
-        ph_attr    = (_cp(_C_CHECK) | curses.A_BOLD) if is_checked else (_cp(_C_CYAN) | curses.A_BOLD)
-        _safe_addstr(win, body_start, prev_x, ph[:prev_w], ph_attr)
-
-        r = body_start + 1
-        for line in wrapped[prev_scroll:]:
-            if r >= max_y - 1:
-                break
-            stripped = line.lstrip()
-            if stripped.startswith("# "):
-                attr = _cp(_C_CYAN) | curses.A_BOLD
-            elif stripped.startswith("## "):
-                attr = _cp(_C_YELLOW) | curses.A_BOLD
-            elif stripped.startswith("### "):
-                attr = _cp(_C_DIM) | curses.A_BOLD
-            elif stripped.startswith(("- ", "* ", "> ")):
-                attr = _cp(_C_DIM)
-            elif stripped.startswith("```"):
-                attr = _cp(_C_GREEN)
-            else:
-                attr = 0
-            _safe_addstr(win, r, prev_x, line[:prev_w], attr)
-            r += 1
-
-        total  = len(wrapped)
-        vis_h  = max_y - 1 - body_start - 1
-        if total > vis_h:
-            pct = f" {prev_scroll + 1}/{total} ↕ "
-            _safe_addstr(win, max_y - 2, prev_x + prev_w - len(pct), pct, _cp(_C_DIM))
+    # ── right column: preview OR cross-checks ────────────────────────────────
+    if cfg.preview_mode == "composed":
+        _draw_ctx_preview(win, stack, prev_scroll, body_start, right_x, right_w, max_y, ctx_items, ctx_idx, items)
+    else:
+        _draw_ctx_checks(win, stack, cfg, prev_scroll, body_start, right_x, right_w, max_y)
 
     return max_y - 1
+
+
+def _draw_ctx_preview(win, stack: list[str], prev_scroll: int,
+                       body_start: int, prev_x: int, prev_w: int, max_y: int,
+                       ctx_items: list[str], ctx_idx: int,
+                       items: list[tuple[str, object]]) -> None:
+    """Composed-stack preview (default) — what the model will actually see.
+
+    If the cursor is on an AVAILABLE row, show THAT block's body instead so
+    the user can skim before adding. Stack-row cursor shows composed-stack.
+    """
+    from mlx_mtp.context import read_meta
+    cur_kind, cur_payload = items[ctx_idx] if 0 <= ctx_idx < len(items) else ("", None)
+
+    if cur_kind == "avail":
+        title = f" preview: {cur_payload} "
+        body_lines = _read_context_content(str(cur_payload))
+    else:
+        if not stack:
+            _safe_addstr(win, body_start, prev_x, " (stack empty — add entries to compose) ",
+                         _cp(_C_DIM))
+            return
+        composed = _build_system_prompt(stack)
+        body_lines = composed.splitlines()
+        total_tok = sum(int(read_meta(n).get("tokens", 0) or 0) for n in stack)
+        title = f" composed stack  {total_tok:,} tok  {total_tok / _BUDGET_WINDOW * 100:.1f}% of 131K "
+
+    wrapped = _wrap_lines(body_lines, prev_w)
+    _safe_addstr(win, body_start, prev_x, title[:prev_w], _cp(_C_CYAN) | curses.A_BOLD)
+
+    r = body_start + 1
+    for line in wrapped[prev_scroll:]:
+        if r >= max_y - 1:
+            break
+        stripped = line.lstrip()
+        if stripped.startswith("# "):
+            attr = _cp(_C_CYAN) | curses.A_BOLD
+        elif stripped.startswith("## "):
+            attr = _cp(_C_YELLOW) | curses.A_BOLD
+        elif stripped.startswith("### "):
+            attr = _cp(_C_DIM) | curses.A_BOLD
+        elif stripped.startswith(("- ", "* ", "> ")):
+            attr = _cp(_C_DIM)
+        elif stripped.startswith("```"):
+            attr = _cp(_C_GREEN)
+        else:
+            attr = 0
+        _safe_addstr(win, r, prev_x, line[:prev_w], attr)
+        r += 1
+
+    total = len(wrapped)
+    vis_h = max_y - 1 - body_start - 1
+    if total > vis_h:
+        pct = f" {prev_scroll + 1}/{total} ↕ "
+        _safe_addstr(win, max_y - 2, prev_x + prev_w - len(pct), pct, _cp(_C_DIM))
+
+
+def _draw_ctx_checks(win, stack: list[str], cfg: TuiConfig,
+                      prev_scroll: int, body_start: int, prev_x: int,
+                      prev_w: int, max_y: int) -> None:
+    """Render the 7 cross-check statuses and the currently-focused detail."""
+    _safe_addstr(win, body_start, prev_x, " cross-checks "[:prev_w],
+                 _cp(_C_CYAN) | curses.A_BOLD)
+
+    if not stack:
+        _safe_addstr(win, body_start + 1, prev_x,
+                     " (stack empty — cross-checks need entries) ", _cp(_C_DIM))
+        return
+
+    results = []
+    for label, fn in _CROSS_CHECKS:
+        try:
+            r = fn(stack)
+        except Exception as e:  # pragma: no cover — never crash the TUI on a check
+            r = {"ok": False, "summary": f"ERROR: {e}", "color": "red", "details": [str(e)]}
+        results.append((label, r))
+
+    # One status row per check
+    r = body_start + 1
+    for i, (label, res) in enumerate(results):
+        if r >= max_y - 1:
+            break
+        colour = res.get("color", "green")
+        color_pair = {"green": _C_GREEN, "yellow": _C_YELLOW, "red": _C_RED}.get(colour, _C_DIM)
+        mark = "✓" if res.get("ok") else "!"
+        is_focused = (i == cfg.check_view)
+        prefix_attr = (_cp(_C_SEL) | curses.A_BOLD) if is_focused else (_cp(color_pair) | curses.A_BOLD)
+        line = f"  {mark} {label:14s}  {res.get('summary','')}"
+        _safe_addstr(win, r, prev_x, line[:prev_w], prefix_attr)
+        r += 1
+
+    # Detail of focused check
+    r += 1
+    if r < max_y - 1:
+        focus_label, focus_res = results[min(cfg.check_view, len(results) - 1)]
+        _safe_addstr(win, r, prev_x, f"  ── {focus_label} ────────"[:prev_w], _cp(_C_DIM) | curses.A_DIM)
+        r += 1
+        details = focus_res.get("details", []) or []
+        for line in details[prev_scroll:]:
+            if r >= max_y - 1:
+                break
+            _safe_addstr(win, r, prev_x, ("   " + str(line))[:prev_w], _cp(_C_DIM))
+            r += 1
 
 
 # ── header / footer ───────────────────────────────────────────────────────────
@@ -898,9 +1260,11 @@ def _draw_footer(win, focus: int, cfg: TuiConfig) -> None:
     if focus == FOCUS_SIDEBAR:
         keys = " q quit   ↑↓ nav   ⏎ launch   Tab→contexts   r refresh "
     else:
-        n    = len(cfg.selected_contexts)
-        info = f" ({n} on)" if n else ""
-        keys = f" q quit   ↑↓ nav   SPACE toggle{info}   ⏎ chat   PgUp/Dn preview   Tab→sidebar "
+        n = len(cfg.stack)
+        info = f" ({n} stacked)" if n else ""
+        mode = "block" if cfg.preview_mode == "single" else "composed"
+        keys = (f" q quit   ↑↓ nav   space add/rm{info}   j/k reorder   p {mode}   "
+                f"c check   d remove   ⏎ chat   Tab→sidebar ")
     try:
         win.addstr(max_y - 1, 0, keys[:max_x - 1], _cp(_C_FOOTER) | curses.A_BOLD)
     except curses.error:
@@ -1031,29 +1395,84 @@ def run(interval: int = 2) -> None:
                         srv_scroll = min(max(0, len(snap.servers) - 1), srv_scroll + 1)
                         break
 
-                # ── contexts ───────────────────────────────────────────────
+                # ── contexts (stack editor) ────────────────────────────────
                 else:
-                    if ch in (curses.KEY_UP, ord("k")):
-                        ctx_idx    = max(0, ctx_idx - 1)
-                        ctx_scroll = max(0, min(ctx_scroll, ctx_idx))
+                    from mlx_mtp.context import get_stack
+                    # Re-derive nav list each tick — stack file is authoritative.
+                    _stack_now = get_stack()
+                    _items_now = _ctx_nav_items(ctx_items, _stack_now)
+                    _selectables = _ctx_selectables(_items_now)
+                    if not _selectables:
+                        continue
+
+                    def _move_sel(direction: int) -> int:
+                        try:
+                            pos = _selectables.index(ctx_idx)
+                        except ValueError:
+                            pos = 0
+                        new_pos = max(0, min(len(_selectables) - 1, pos + direction))
+                        return _selectables[new_pos]
+
+                    cur_kind = _items_now[ctx_idx][0] if 0 <= ctx_idx < len(_items_now) else ""
+                    cur_name = _ctx_name_at(_items_now, ctx_idx)
+
+                    # ↑/↓ — pure navigation across both sections
+                    if ch == curses.KEY_UP:
+                        ctx_idx = _move_sel(-1)
+                        prev_scroll = 0
+                        break
+                    if ch == curses.KEY_DOWN:
+                        ctx_idx = _move_sel(+1)
                         prev_scroll = 0
                         break
 
-                    if ch in (curses.KEY_DOWN, ord("j")):
-                        ctx_idx = min(max(0, len(ctx_items) - 1), ctx_idx + 1)
-                        if ctx_idx - ctx_scroll >= vis_ctx:
-                            ctx_scroll = ctx_idx - vis_ctx + 1
-                        prev_scroll = 0
+                    # j/k — reorder WITHIN stack; fall back to nav when on available
+                    if ch == ord("k"):
+                        if cur_kind == "stack" and cur_name:
+                            cfg.reorder(cur_name, -1)
+                        else:
+                            ctx_idx = _move_sel(-1)
+                        break
+                    if ch == ord("j"):
+                        if cur_kind == "stack" and cur_name:
+                            cfg.reorder(cur_name, +1)
+                        else:
+                            ctx_idx = _move_sel(+1)
                         break
 
+                    # space — toggle in/out of stack
                     if ch == ord(" "):
-                        if ctx_items:
-                            cfg.toggle(ctx_items[ctx_idx])
+                        if cur_name:
+                            cfg.toggle(cur_name)
+                        break
+
+                    # d — remove from stack (only if on stack row)
+                    if ch in (ord("d"), ord("D"), curses.KEY_DC):
+                        if cur_kind == "stack" and cur_name:
+                            cfg.toggle(cur_name)  # same as remove for stack entries
+                        break
+
+                    # p — cycle preview mode
+                    if ch in (ord("p"), ord("P")):
+                        cfg.preview_mode = "single" if cfg.preview_mode == "composed" else "composed"
+                        cfg.save()
+                        prev_scroll = 0
+                        break
+
+                    # c — cycle cross-check detail focus
+                    if ch in (ord("c"), ord("C")):
+                        cfg.check_view = (cfg.check_view + 1) % len(_CROSS_CHECKS)
+                        cfg.save()
+                        prev_scroll = 0
+                        break
+
+                    # R — reset stack (shifted 'r' would refresh globally; use caps R here via x)
+                    if ch in (ord("x"), ord("X")):
+                        cfg.clear_stack()
                         break
 
                     if ch in (curses.KEY_ENTER, ord("\n"), ord("\r")):
-                        sel = sorted(cfg.selected_contexts)
-                        names = sel if sel else ([ctx_items[ctx_idx]] if ctx_items else [])
+                        names = _stack_now if _stack_now else ([cur_name] if cur_name else [])
                         system = _build_system_prompt(names) if names else None
                         _tui_chat(win, snap, system=system)
                         break
