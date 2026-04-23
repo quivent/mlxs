@@ -7925,40 +7925,148 @@ def _cmd_manifest(argv: list[str]) -> int:
 
 # ─────────────────────────────── mlx docs ─────────────────────────────────
 
-def _cmd_docs(argv: list[str]) -> int:
-    """Display the mlx_mtp documentation.
+_DOCS_DIR = Path(__file__).parent / "docs"
 
-    Renderer priority: glow → bat → less → stdout.
-    """
+
+def _docs_render(path: Path) -> int:
+    """Render a markdown file via glow → bat → less → stdout (renderer fallback)."""
     import shutil
     import subprocess as _sp
-
-    if argv and argv[0] in ("-h", "--help"):
-        print("Usage: mlx docs")
-        print("Renders the mlx_mtp documentation (src/mlx_mtp/docs/mlx_mtp.md).")
-        print("Renderer: glow > bat > less > stdout.")
-        return 0
-
-    docs_file = Path(__file__).parent / "docs" / "mlx_mtp.md"
-    if not docs_file.exists():
-        print(_red("docs not found:"), str(docs_file), file=sys.stderr)
-        return 1
-
     if shutil.which("glow"):
-        return _sp.run(["glow", str(docs_file)]).returncode
-
+        return _sp.run(["glow", str(path)]).returncode
     if shutil.which("bat"):
         return _sp.run(
-            ["bat", "--language=markdown", "--style=plain,header", str(docs_file)]
+            ["bat", "--language=markdown", "--style=plain,header", str(path)]
         ).returncode
-
     if shutil.which("less"):
         proc = _sp.Popen(["less", "-R"], stdin=_sp.PIPE)
-        proc.communicate(docs_file.read_bytes())
+        proc.communicate(path.read_bytes())
         return proc.returncode or 0
-
-    print(docs_file.read_text())
+    print(path.read_text())
     return 0
+
+
+def _docs_list() -> list[tuple[Path, str]]:
+    """All docs/*.md with a one-line description pulled from the first H1 or
+    first non-blank prose line. Priority-sorted (quickstart first)."""
+    if not _DOCS_DIR.exists():
+        return []
+    priority = {
+        "quickstart": 0, "concepts": 1, "discourse-loop": 2,
+        "pools": 3, "tui-guide": 4, "mlx_mtp": 5, "memory_suite": 6,
+        "live_kv_cache_extraction": 7, "camel_socratic_audit": 9,
+    }
+    rows: list[tuple[Path, str]] = []
+    for p in _DOCS_DIR.glob("*.md"):
+        desc = ""
+        try:
+            for line in p.read_text().splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                if s.startswith("#"):
+                    desc = s.lstrip("# ").strip()
+                    # Prefer the next prose line, but keep the heading as fallback
+                    continue
+                if s.startswith("*") and s.endswith("*"):
+                    desc = s.strip("* ")
+                    break
+                desc = s
+                break
+        except OSError:
+            pass
+        rows.append((p, desc))
+    rows.sort(key=lambda t: (priority.get(t[0].stem, 8), t[0].stem))
+    return rows
+
+
+def _docs_search(query: str) -> int:
+    """Grep across docs, print file:line + context. Case-insensitive."""
+    if not query.strip():
+        print(_red("empty query"), file=sys.stderr)
+        return 2
+    import re as _re
+    pat = _re.compile(_re.escape(query), _re.IGNORECASE)
+    rows = _docs_list()
+    total_hits = 0
+    for p, _desc in rows:
+        try:
+            lines = p.read_text().splitlines()
+        except OSError:
+            continue
+        hits = [(i, ln) for i, ln in enumerate(lines, 1) if pat.search(ln)]
+        if not hits:
+            continue
+        print(_bold(_cyan(p.stem)) + _dim(f"  ({len(hits)} match{'es' if len(hits) != 1 else ''})"))
+        for i, ln in hits[:5]:
+            # Bold the match inside the line
+            highlighted = pat.sub(lambda m: _yellow(m.group(0)), ln)
+            print(f"  {_dim(f'{i:>4}:')}  {highlighted.strip()[:120]}")
+        if len(hits) > 5:
+            print(_dim(f"       … and {len(hits) - 5} more"))
+        print()
+        total_hits += len(hits)
+    if total_hits == 0:
+        print(_dim(f"no matches for {query!r}"))
+        return 1
+    return 0
+
+
+def _cmd_docs(argv: list[str]) -> int:
+    """Display or search the mlx_mtp documentation.
+
+    Usage:
+      mlx docs                       Render the top-level overview
+      mlx docs list                  List every doc + one-line description
+      mlx docs concepts              Compressed index of primary concepts
+      mlx docs <name>                Render docs/<name>.md (name-match)
+      mlx docs search <query...>     Grep across all docs (case-insensitive)
+      mlx docs <query...>            Falls back to search if <query> isn't a doc stem
+    """
+    if argv and argv[0] in ("-h", "--help"):
+        print(_cmd_docs.__doc__.strip() if _cmd_docs.__doc__ else "mlx docs")
+        print()
+        rows = _docs_list()
+        if rows:
+            w = max(len(p.stem) for p, _ in rows)
+            print(_bold("Available docs:"))
+            for p, desc in rows:
+                print(f"  {_cyan(p.stem.ljust(w))}  {_dim(desc[:80])}")
+        return 0
+
+    # No args → render the top-level overview
+    if not argv:
+        top = _DOCS_DIR / "mlx_mtp.md"
+        if not top.exists():
+            print(_red("docs not found:"), str(top), file=sys.stderr)
+            return 1
+        return _docs_render(top)
+
+    sub = argv[0]
+
+    if sub == "list":
+        rows = _docs_list()
+        if not rows:
+            print(_dim("no docs found"))
+            return 0
+        w = max(len(p.stem) for p, _ in rows)
+        for p, desc in rows:
+            print(f"  {_cyan(p.stem.ljust(w))}  {_dim(desc[:80])}")
+        return 0
+
+    if sub in ("search", "grep", "find", "-s"):
+        if len(argv) < 2:
+            print(_red("usage: mlx docs search <query>"), file=sys.stderr)
+            return 2
+        return _docs_search(" ".join(argv[1:]))
+
+    # Name-match: render docs/<sub>.md if it exists
+    candidate = _DOCS_DIR / f"{sub}.md"
+    if candidate.exists():
+        return _docs_render(candidate)
+
+    # Fallback — treat the whole argv as a search query
+    return _docs_search(" ".join(argv))
 
 
 def _mind_split_path(path: str) -> tuple[str, str]:
@@ -8898,9 +9006,10 @@ def _cmd_discourse(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(_bold(_yellow("mlx discourse")) + " — conversation lifecycle on top of a shared server")
         print()
-        print(f"  {_cyan('mlx discourse start --pool NAME [--new] [--kind K] [--model M] [--chat]')}")
-        print(f"    Activate (or create) a training-tagged KV pool on the running server.")
-        print(f"    --new creates the pool if missing. --chat opens interactive chat.")
+        print(f"  {_cyan('mlx discourse start --pool NAME [--new] [--kind K] [--model M] [--stack a,b,c] [--chat]')}")
+        print(f"    Activate (or create) a discourse-tagged KV pool on the running server.")
+        print(f"    --new creates the pool if missing.  --chat opens interactive chat.")
+        print(f"    --stack sets the context stack before chat (overrides project linkage).")
         print()
         print(f"  {_cyan('mlx discourse stop --pool NAME [--park]')}")
         print(f"    Save the pool's KV to drive. --park also evicts from LRU.")
@@ -8946,6 +9055,9 @@ def _cmd_discourse(argv: list[str]) -> int:
         ap.add_argument("--kind", default="discourse", help="Pool kind (default: discourse)")
         ap.add_argument("--model", default=None, help="Model alias/path to bind at creation")
         ap.add_argument("--project", default=None, help="Project to link (applies its stack)")
+        ap.add_argument("--stack", default=None,
+                        help="Explicit context stack (comma-separated names); "
+                             "wins over project stack; blank string clears the stack")
         ap.add_argument("--chat", action="store_true", help="Open chat after activation")
         ap.add_argument("--port", default=None, help="Target serve port (default: first healthy)")
         ap.add_argument("-h", "--help", action="store_true")
@@ -8971,13 +9083,29 @@ def _cmd_discourse(argv: list[str]) -> int:
                 return 1
 
         cfg = _pools.read(args.pool) or {}
-        # Project linkage: apply its context stack
-        proj = args.project or cfg.get("project")
-        if proj:
-            pcfg = _prj.read_config(proj)
-            if pcfg and pcfg.get("stack"):
-                _ctx.set_stack(list(pcfg["stack"]))
-                print(_dim(f"[discourse] stack ← project {proj}: {', '.join(pcfg['stack'])}"))
+        # Stack application — explicit --stack wins, else project stack, else
+        # leave the global .stack in place (whatever user had set). Validate
+        # context names so typos don't silently yield an empty stack.
+        if args.stack is not None:
+            names = [s.strip() for s in args.stack.split(",") if s.strip()]
+            missing = [n for n in names if _ctx.read_context(n) is None]
+            if missing:
+                print(_red(f"[discourse] unknown context(s): {', '.join(missing)}"),
+                      file=sys.stderr)
+                print(_dim("  see:  mlx context list"), file=sys.stderr)
+                return 1
+            _ctx.set_stack(names)
+            if names:
+                print(_dim(f"[discourse] stack ← --stack: {', '.join(names)}"))
+            else:
+                print(_dim("[discourse] stack cleared (--stack='')"))
+        else:
+            proj = args.project or cfg.get("project")
+            if proj:
+                pcfg = _prj.read_config(proj)
+                if pcfg and pcfg.get("stack"):
+                    _ctx.set_stack(list(pcfg["stack"]))
+                    print(_dim(f"[discourse] stack ← project {proj}: {', '.join(pcfg['stack'])}"))
 
         # Ensure a server is running
         target = _resolve_server(args.port)
@@ -9925,9 +10053,22 @@ def _paths_task_discourse_new() -> int:
         return 2
     model = _paths_ask("Model", "llama")
     kind = _paths_ask("Kind (discourse/oracle/project/ad-hoc)", "discourse")
+    # Suggest a sensible default stack based on the model alias so the model
+    # enters the chat knowing its own architecture. User can override / clear.
+    from mlx_mtp import context as _ctx_m
+    default_stack = "llama-local" if model.lower().startswith("llama") else ""
+    avail = [p.stem for p in _ctx_m.list_contexts()]
+    if default_stack and default_stack not in avail:
+        default_stack = ""
+    stack_hint = _paths_ask(
+        "Context stack (comma-separated; blank = no stack; '-' = keep current)",
+        default_stack,
+    )
     print()
     cmd = ["discourse", "start", "--pool", pool, "--new",
            "--kind", kind, "--model", model, "--chat"]
+    if stack_hint != "-":
+        cmd += ["--stack", stack_hint]   # may be "" → clears stack explicitly
     print(_dim("  fine print:"))
     print(f"    {_green('mlx ' + ' '.join(cmd))}")
     print()

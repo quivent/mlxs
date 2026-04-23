@@ -73,7 +73,6 @@ _SIDEBAR: list[tuple[str, list[str] | None, str | None]] = [
     ("use",           ["use"],                 "capture"),
     ("paths",         ["paths", "--help"],     "capture"),
     ("browse docs",   None,                    "docs-mode"),
-    ("? help",        None,                    "help-mode"),
 ]
 
 _SELECTABLES: list[int] = [i for i, (_, a, _m) in enumerate(_SIDEBAR) if a is not None]
@@ -477,7 +476,7 @@ def _draw_docs(win, focused: bool, doc_sel: int, doc_scroll: int,
     docs = _list_docs_files()
 
     hint = "  [Tab] to focus" if not focused else (
-        "  [↑↓/jk] list  [PgUp/Dn] scroll  [Enter] jump-to-top  [?] help  [Tab] back")
+        "  [↑↓/jk] list  [PgUp/Dn] scroll  [Enter] jump-to-top  [Tab] back")
     lbl = f"  DOCS  ({len(docs)} files){hint}"
     _safe_addstr(win, row, cx, lbl, _cp(_C_YELLOW) | curses.A_BOLD)
     row += 1
@@ -566,94 +565,6 @@ def _draw_docs(win, focused: bool, doc_sel: int, doc_scroll: int,
         _safe_addstr(win, max_y - 2, prev_x + prev_w - len(pct), pct, _cp(_C_DIM))
 
     return max_y - 1
-
-
-# ── help overlay ──────────────────────────────────────────────────────────────
-
-_HELP_BY_FOCUS = {
-    FOCUS_SIDEBAR: [
-        ("↑/↓ or j/k",  "move in the sidebar"),
-        ("Enter",       "run the selected item"),
-        ("PgUp/PgDn",   "scroll the servers pane"),
-        ("Tab",         "focus the context stack"),
-    ],
-    FOCUS_CONTEXTS: [
-        ("↑/↓",          "navigate stack + available"),
-        ("Space",        "stack row → remove  |  available row → append"),
-        ("j/k",          "reorder in stack (nav in available)"),
-        ("d / Del",      "remove current stack entry"),
-        ("p",            "toggle preview: composed ↔ single block"),
-        ("c",            "cycle cross-check focus"),
-        ("P (shift-p)",  "cycle stack scope: global → project → …"),
-        ("x",            "clear the current-scope stack"),
-        ("Enter",        "open chat with the current stack"),
-        ("PgUp/PgDn",    "scroll the preview pane"),
-        ("Tab",          "focus the sidebar"),
-    ],
-    FOCUS_DOCS: [
-        ("↑/↓ or j/k",  "navigate the file list"),
-        ("PgUp/PgDn",   "scroll the rendered preview"),
-        ("Enter",       "jump preview scroll to top"),
-        ("Tab",         "focus the sidebar"),
-    ],
-}
-
-_HELP_GLOBAL = [
-    ("q / Ctrl-C", "quit"),
-    ("r",          "refresh"),
-    ("?",          "this help (press any key to dismiss)"),
-    ("Tab",        "cycle focus"),
-]
-
-
-def _draw_help_overlay(win, focus: int) -> None:
-    """Modal help overlay. Draws over whatever panel is active."""
-    max_y, max_x = win.getmaxyx()
-    rows = [
-        ("Global", _HELP_GLOBAL),
-        ({FOCUS_SIDEBAR: "Sidebar", FOCUS_CONTEXTS: "Context stack", FOCUS_DOCS: "Docs"}.get(focus, "Panel"),
-         _HELP_BY_FOCUS.get(focus, [])),
-    ]
-    # Compute box size
-    key_w = max((len(k) for section, items in rows for k, _ in items), default=10)
-    line_w = min(max_x - 6, max(48, key_w + 40))
-    box_h = 2 + sum(1 + len(items) + 1 for _sec, items in rows) + 2
-    box_w = line_w + 4
-    oy = max(1, (max_y - box_h) // 2)
-    ox = max(1, (max_x - box_w) // 2)
-
-    # Clear + border
-    for r in range(oy, min(max_y - 1, oy + box_h)):
-        _safe_addstr(win, r, ox, " " * min(box_w, max_x - ox - 1),
-                     _cp(_C_HEADER) | curses.A_BOLD)
-
-    title = " Keyboard — press any key to dismiss "
-    _safe_addstr(win, oy, ox + 1, title[:box_w - 2], _cp(_C_HEADER) | curses.A_BOLD)
-
-    r = oy + 2
-    for section, items in rows:
-        if not items:
-            continue
-        _safe_addstr(win, r, ox + 2, section, _cp(_C_YELLOW) | curses.A_BOLD)
-        r += 1
-        for k, desc in items:
-            line = f"  {k.ljust(key_w)}   {desc}"
-            _safe_addstr(win, r, ox + 2, line[:box_w - 4], _cp(_C_DIM))
-            r += 1
-        r += 1
-    win.refresh()
-
-
-def _show_help_overlay(win, focus: int) -> None:
-    """Draw help, block until a key is pressed, then fall through to redraw."""
-    _draw_help_overlay(win, focus)
-    # Restore blocking to receive the dismiss key cleanly
-    win.nodelay(False)
-    try:
-        win.getch()
-    except curses.error:
-        pass
-    win.nodelay(True)
 
 
 # ── server data ────────────────────────────────────────────────────────────────
@@ -1637,10 +1548,6 @@ def run(interval: int = 2) -> None:
                              FOCUS_DOCS: FOCUS_SIDEBAR}.get(focus, FOCUS_SIDEBAR)
                     break
 
-                if ch == ord("?"):
-                    _show_help_overlay(win, focus)
-                    break
-
                 if ch == curses.KEY_RESIZE:
                     curses.resizeterm(*win.getmaxyx())
                     break
@@ -1659,12 +1566,9 @@ def run(interval: int = 2) -> None:
 
                     if ch in (curses.KEY_ENTER, ord("\n"), ord("\r")):
                         _, argv, mode = _SIDEBAR[sidebar_sel]
-                        # Modes that don't need argv: docs-mode / help-mode.
+                        # Mode that doesn't need argv: docs-mode.
                         if mode == "docs-mode":
                             focus = FOCUS_DOCS
-                            break
-                        if mode == "help-mode":
-                            _show_help_overlay(win, focus)
                             break
                         if not argv:
                             break
