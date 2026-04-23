@@ -8983,9 +8983,12 @@ def _cmd_discourse(argv: list[str]) -> int:
         target = _resolve_server(args.port)
         if target is None:
             print(_yellow("[discourse] no server running — starting one…"))
-            serve_argv: list[str] = ["--socratic"]
+            # Model alias MUST come first — _cmd_serve's alias-to-`--model`
+            # resolution only fires when argv[0] is a bare positional.
+            serve_argv: list[str] = []
             if cfg.get("model"):
                 serve_argv.append(cfg["model"])
+            serve_argv.append("--socratic")
             rc = _cmd_serve(serve_argv)
             if rc != 0:
                 return rc

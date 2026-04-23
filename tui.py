@@ -38,6 +38,7 @@ from urllib import request as _urllib_req
 SIDEBAR_W      = 16
 FOCUS_SIDEBAR  = 0
 FOCUS_CONTEXTS = 1
+FOCUS_DOCS     = 2
 
 # ── sidebar items ─────────────────────────────────────────────────────────────
 # (label, argv|None, mode|None)
@@ -68,6 +69,11 @@ _SIDEBAR: list[tuple[str, list[str] | None, str | None]] = [
     ("manifest",      ["manifest"],            "capture"),
     ("optimizations", ["optimizations"],       "capture"),
     ("docs",          ["docs"],                "capture"),
+    ("── Browse ──",  None,                    None),
+    ("use",           ["use"],                 "capture"),
+    ("paths",         ["paths", "--help"],     "capture"),
+    ("browse docs",   None,                    "docs-mode"),
+    ("? help",        None,                    "help-mode"),
 ]
 
 _SELECTABLES: list[int] = [i for i, (_, a, _m) in enumerate(_SIDEBAR) if a is not None]
@@ -421,6 +427,233 @@ _CROSS_CHECKS: list[tuple[str, callable]] = [  # type: ignore[type-arg]
     ("redundancy",   _cc_redundancy),
     ("tag-conflict", _cc_tag_conflicts),
 ]
+
+
+# ── docs browser ──────────────────────────────────────────────────────────────
+
+_DOCS_DIR = Path(__file__).resolve().parent / "docs"
+
+
+def _list_docs_files() -> list[tuple[str, Path]]:
+    """Return (display_name, path) for each .md in docs/, quickstart first."""
+    if not _DOCS_DIR.exists():
+        return []
+    # Priority order for orientation-friendly sort
+    priority = {
+        "quickstart": 0,
+        "discourse-loop": 1,
+        "pools": 2,
+        "tui-guide": 3,
+        "mlx_mtp": 4,
+        "memory_suite": 5,
+        "live_kv_cache_extraction": 6,
+        "camel_socratic_audit": 9,
+    }
+    items: list[tuple[str, Path]] = []
+    for p in _DOCS_DIR.glob("*.md"):
+        items.append((p.stem, p))
+    items.sort(key=lambda t: (priority.get(t[0], 7), t[0]))
+    return items
+
+
+def _docs_first_line(p: Path) -> str:
+    try:
+        for line in p.read_text().splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                if s.startswith("#"):
+                    return s.lstrip("# ").strip()[:80]
+                continue
+            return s[:80]
+    except OSError:
+        pass
+    return ""
+
+
+def _draw_docs(win, focused: bool, doc_sel: int, doc_scroll: int,
+               prev_scroll: int, row: int, cx: int, cw: int) -> int:
+    """Two-pane docs browser: list on left, rendered content on right."""
+    max_y, _ = win.getmaxyx()
+    docs = _list_docs_files()
+
+    hint = "  [Tab] to focus" if not focused else (
+        "  [↑↓/jk] list  [PgUp/Dn] scroll  [Enter] jump-to-top  [?] help  [Tab] back")
+    lbl = f"  DOCS  ({len(docs)} files){hint}"
+    _safe_addstr(win, row, cx, lbl, _cp(_C_YELLOW) | curses.A_BOLD)
+    row += 1
+    _hline(win, row, cx, cw)
+    row += 1
+
+    if not docs:
+        _safe_addstr(win, row, cx + 4, "no docs found in package", _cp(_C_DIM))
+        return row + 2
+
+    list_w     = min(30, max(18, cw // 3))
+    sep_x      = cx + list_w
+    prev_x     = sep_x + 1
+    prev_w     = max(10, cw - list_w - 2)
+    body_start = row
+
+    # Clamp + scroll
+    doc_sel = max(0, min(len(docs) - 1, doc_sel))
+    vis_rows = max(1, max_y - body_start - 1)
+    if doc_sel < doc_scroll:
+        doc_scroll = doc_sel
+    if doc_sel - doc_scroll >= vis_rows:
+        doc_scroll = doc_sel - vis_rows + 1
+
+    # ── left column: doc file list ─────────────────────────────────────────
+    for offset in range(vis_rows):
+        idx = doc_scroll + offset
+        if idx >= len(docs):
+            break
+        r = body_start + offset
+        name, _p = docs[idx]
+        is_cur = (idx == doc_sel)
+        if is_cur and focused:
+            row_attr = _cp(_C_SEL) | curses.A_BOLD
+        elif is_cur:
+            row_attr = _cp(_C_UNFOCUS) | curses.A_BOLD
+        else:
+            row_attr = 0
+        _safe_addstr(win, r, cx, " " * list_w, row_attr)
+        _safe_addstr(win, r, cx + 1, name[:list_w - 2], row_attr)
+
+    # ── vertical separator ──────────────────────────────────────────────────
+    for r in range(body_start, max_y - 1):
+        try:
+            win.addch(r, sep_x, ord("│"), _cp(_C_DIM) | curses.A_DIM)
+        except curses.error:
+            pass
+
+    # ── right column: rendered content of selected doc ──────────────────────
+    sel_name, sel_path = docs[doc_sel]
+    try:
+        body = sel_path.read_text().splitlines()
+    except OSError as e:
+        body = [f"(could not read: {e})"]
+
+    title = f" {sel_name}.md "
+    _safe_addstr(win, body_start, prev_x, title[:prev_w], _cp(_C_CYAN) | curses.A_BOLD)
+
+    wrapped = _wrap_lines(body, prev_w)
+    r = body_start + 1
+    for line in wrapped[prev_scroll:]:
+        if r >= max_y - 1:
+            break
+        stripped = line.lstrip()
+        if stripped.startswith("# "):
+            attr = _cp(_C_CYAN) | curses.A_BOLD
+        elif stripped.startswith("## "):
+            attr = _cp(_C_YELLOW) | curses.A_BOLD
+        elif stripped.startswith("### "):
+            attr = _cp(_C_DIM) | curses.A_BOLD
+        elif stripped.startswith(("- ", "* ", "> ")):
+            attr = _cp(_C_DIM)
+        elif stripped.startswith("```"):
+            attr = _cp(_C_GREEN)
+        elif stripped.startswith("|"):
+            attr = _cp(_C_DIM)
+        else:
+            attr = 0
+        _safe_addstr(win, r, prev_x, line[:prev_w], attr)
+        r += 1
+
+    total = len(wrapped)
+    vis_h = max_y - 1 - body_start - 1
+    if total > vis_h:
+        pct = f" {prev_scroll + 1}/{total} ↕ "
+        _safe_addstr(win, max_y - 2, prev_x + prev_w - len(pct), pct, _cp(_C_DIM))
+
+    return max_y - 1
+
+
+# ── help overlay ──────────────────────────────────────────────────────────────
+
+_HELP_BY_FOCUS = {
+    FOCUS_SIDEBAR: [
+        ("↑/↓ or j/k",  "move in the sidebar"),
+        ("Enter",       "run the selected item"),
+        ("PgUp/PgDn",   "scroll the servers pane"),
+        ("Tab",         "focus the context stack"),
+    ],
+    FOCUS_CONTEXTS: [
+        ("↑/↓",          "navigate stack + available"),
+        ("Space",        "stack row → remove  |  available row → append"),
+        ("j/k",          "reorder in stack (nav in available)"),
+        ("d / Del",      "remove current stack entry"),
+        ("p",            "toggle preview: composed ↔ single block"),
+        ("c",            "cycle cross-check focus"),
+        ("P (shift-p)",  "cycle stack scope: global → project → …"),
+        ("x",            "clear the current-scope stack"),
+        ("Enter",        "open chat with the current stack"),
+        ("PgUp/PgDn",    "scroll the preview pane"),
+        ("Tab",          "focus the sidebar"),
+    ],
+    FOCUS_DOCS: [
+        ("↑/↓ or j/k",  "navigate the file list"),
+        ("PgUp/PgDn",   "scroll the rendered preview"),
+        ("Enter",       "jump preview scroll to top"),
+        ("Tab",         "focus the sidebar"),
+    ],
+}
+
+_HELP_GLOBAL = [
+    ("q / Ctrl-C", "quit"),
+    ("r",          "refresh"),
+    ("?",          "this help (press any key to dismiss)"),
+    ("Tab",        "cycle focus"),
+]
+
+
+def _draw_help_overlay(win, focus: int) -> None:
+    """Modal help overlay. Draws over whatever panel is active."""
+    max_y, max_x = win.getmaxyx()
+    rows = [
+        ("Global", _HELP_GLOBAL),
+        ({FOCUS_SIDEBAR: "Sidebar", FOCUS_CONTEXTS: "Context stack", FOCUS_DOCS: "Docs"}.get(focus, "Panel"),
+         _HELP_BY_FOCUS.get(focus, [])),
+    ]
+    # Compute box size
+    key_w = max((len(k) for section, items in rows for k, _ in items), default=10)
+    line_w = min(max_x - 6, max(48, key_w + 40))
+    box_h = 2 + sum(1 + len(items) + 1 for _sec, items in rows) + 2
+    box_w = line_w + 4
+    oy = max(1, (max_y - box_h) // 2)
+    ox = max(1, (max_x - box_w) // 2)
+
+    # Clear + border
+    for r in range(oy, min(max_y - 1, oy + box_h)):
+        _safe_addstr(win, r, ox, " " * min(box_w, max_x - ox - 1),
+                     _cp(_C_HEADER) | curses.A_BOLD)
+
+    title = " Keyboard — press any key to dismiss "
+    _safe_addstr(win, oy, ox + 1, title[:box_w - 2], _cp(_C_HEADER) | curses.A_BOLD)
+
+    r = oy + 2
+    for section, items in rows:
+        if not items:
+            continue
+        _safe_addstr(win, r, ox + 2, section, _cp(_C_YELLOW) | curses.A_BOLD)
+        r += 1
+        for k, desc in items:
+            line = f"  {k.ljust(key_w)}   {desc}"
+            _safe_addstr(win, r, ox + 2, line[:box_w - 4], _cp(_C_DIM))
+            r += 1
+        r += 1
+    win.refresh()
+
+
+def _show_help_overlay(win, focus: int) -> None:
+    """Draw help, block until a key is pressed, then fall through to redraw."""
+    _draw_help_overlay(win, focus)
+    # Restore blocking to receive the dismiss key cleanly
+    win.nodelay(False)
+    try:
+        win.getch()
+    except curses.error:
+        pass
+    win.nodelay(True)
 
 
 # ── server data ────────────────────────────────────────────────────────────────
@@ -1312,6 +1545,7 @@ def _draw_footer(win, focus: int, cfg: TuiConfig) -> None:
 def _render(win, snap: Snapshot, cfg: TuiConfig, ctx_items: list[str],
             focus: int, sidebar_sel: int, sidebar_scroll: int,
             srv_scroll: int, ctx_idx: int, ctx_scroll: int, prev_scroll: int,
+            doc_sel: int, doc_scroll: int,
             interval: int, next_refresh: float) -> None:
     win.erase()
     max_y, max_x = win.getmaxyx()
@@ -1328,8 +1562,11 @@ def _render(win, snap: Snapshot, cfg: TuiConfig, ctx_items: list[str],
     if row < max_y - 5:
         row = _draw_tasks(win, snap, row, cx, cw)
     if row < max_y - 3:
-        _draw_contexts(win, ctx_items, cfg, focus == FOCUS_CONTEXTS,
-                       ctx_idx, ctx_scroll, prev_scroll, row, cx, cw)
+        if focus == FOCUS_DOCS:
+            _draw_docs(win, True, doc_sel, doc_scroll, prev_scroll, row, cx, cw)
+        else:
+            _draw_contexts(win, ctx_items, cfg, focus == FOCUS_CONTEXTS,
+                           ctx_idx, ctx_scroll, prev_scroll, row, cx, cw)
 
     _draw_footer(win, focus, cfg)
     win.refresh()
@@ -1359,6 +1596,8 @@ def run(interval: int = 2) -> None:
         ctx_idx        = 0
         ctx_scroll     = 0
         prev_scroll    = 0
+        doc_sel        = 0
+        doc_scroll     = 0
 
         next_refresh = time.time() + interval
 
@@ -1372,6 +1611,7 @@ def run(interval: int = 2) -> None:
             _render(win, snap, cfg, ctx_items,
                     focus, sidebar_sel, sidebar_scroll,
                     srv_scroll, ctx_idx, ctx_scroll, prev_scroll,
+                    doc_sel, doc_scroll,
                     interval, next_refresh)
 
             deadline = min(next_refresh, time.time() + 0.25)
@@ -1391,7 +1631,14 @@ def run(interval: int = 2) -> None:
                     break
 
                 if ch == ord("\t"):
-                    focus = FOCUS_CONTEXTS if focus == FOCUS_SIDEBAR else FOCUS_SIDEBAR
+                    # Cycle: sidebar → contexts → docs → sidebar
+                    focus = {FOCUS_SIDEBAR: FOCUS_CONTEXTS,
+                             FOCUS_CONTEXTS: FOCUS_DOCS,
+                             FOCUS_DOCS: FOCUS_SIDEBAR}.get(focus, FOCUS_SIDEBAR)
+                    break
+
+                if ch == ord("?"):
+                    _show_help_overlay(win, focus)
                     break
 
                 if ch == curses.KEY_RESIZE:
@@ -1412,6 +1659,13 @@ def run(interval: int = 2) -> None:
 
                     if ch in (curses.KEY_ENTER, ord("\n"), ord("\r")):
                         _, argv, mode = _SIDEBAR[sidebar_sel]
+                        # Modes that don't need argv: docs-mode / help-mode.
+                        if mode == "docs-mode":
+                            focus = FOCUS_DOCS
+                            break
+                        if mode == "help-mode":
+                            _show_help_overlay(win, focus)
+                            break
                         if not argv:
                             break
                         if mode == "chat":
@@ -1430,6 +1684,28 @@ def run(interval: int = 2) -> None:
                     if ch in (curses.KEY_NPAGE,):
                         srv_scroll = min(max(0, len(snap.servers) - 1), srv_scroll + 1)
                         break
+
+                # ── docs browser ───────────────────────────────────────────
+                elif focus == FOCUS_DOCS:
+                    docs_list = _list_docs_files()
+                    if docs_list:
+                        if ch in (curses.KEY_UP, ord("k")):
+                            doc_sel = max(0, doc_sel - 1)
+                            prev_scroll = 0
+                            break
+                        if ch in (curses.KEY_DOWN, ord("j")):
+                            doc_sel = min(len(docs_list) - 1, doc_sel + 1)
+                            prev_scroll = 0
+                            break
+                        if ch == curses.KEY_PPAGE:
+                            prev_scroll = max(0, prev_scroll - 5)
+                            break
+                        if ch == curses.KEY_NPAGE:
+                            prev_scroll += 5
+                            break
+                        if ch in (curses.KEY_ENTER, ord("\n"), ord("\r")):
+                            prev_scroll = 0
+                            break
 
                 # ── contexts (stack editor) ────────────────────────────────
                 else:
