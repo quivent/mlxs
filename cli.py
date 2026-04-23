@@ -8926,7 +8926,7 @@ def _cmd_discourse(argv: list[str]) -> int:
         names = _pools.list_pools()
         print(_bold(f"Pools ({len(names)} registered)"))
         if not names:
-            print(_dim("  (none — try: mlx pool new <name> --kind training)"))
+            print(_dim("  (none — try: mlx pool new <name> --kind discourse)"))
             return 0
         for n in names:
             cfg = _pools.read(n) or {}
@@ -8943,7 +8943,7 @@ def _cmd_discourse(argv: list[str]) -> int:
         ap = argparse.ArgumentParser(prog="mlx discourse start", add_help=False)
         ap.add_argument("--pool", default=None, help="Pool name (required)")
         ap.add_argument("--new", action="store_true", help="Create the pool if missing")
-        ap.add_argument("--kind", default="training", help="Pool kind (default: training)")
+        ap.add_argument("--kind", default="discourse", help="Pool kind (default: discourse)")
         ap.add_argument("--model", default=None, help="Model alias/path to bind at creation")
         ap.add_argument("--project", default=None, help="Project to link (applies its stack)")
         ap.add_argument("--chat", action="store_true", help="Open chat after activation")
@@ -9286,7 +9286,7 @@ def _cmd_pool(argv: list[str]) -> int:
         print(_bold("Subcommands"))
         print(f"  {_cyan('mlx pool list')}                        List all pools + last-activation")
         print(f"  {_cyan('mlx pool new NAME [opts]')}             Register a new pool")
-        print(f"    {_dim('--kind training|oracle|project|ad-hoc')}")
+        print(f"    {_dim('--kind discourse|oracle|project|ad-hoc')}")
         print(f"    {_dim('--model ALIAS')}      bind to a model (required for load)")
         print(f"    {_dim('--project NAME')}     link to a project")
         print(f"    {_dim('--session NAME')}     explicit session file (default: pool name)")
@@ -9306,7 +9306,7 @@ def _cmd_pool(argv: list[str]) -> int:
     if sub == "list":
         names = _pools.list_pools()
         if not names:
-            print(_dim("no pools yet — try:  mlx pool new <name> --kind training"))
+            print(_dim("no pools yet — try:  mlx pool new <name> --kind discourse"))
             return 0
         name_w = max(len(n) for n in names)
         import datetime as _dt
@@ -9905,7 +9905,7 @@ def _paths_task_new_project() -> int:
     print()
     print(_dim("  fine print:"))
     cmd1 = ["project", "new", name, "--model", model, "--stack", stack_s, "--pool", pool]
-    cmd2 = ["pool", "new", pool, "--kind", "training", "--model", model, "--project", name]
+    cmd2 = ["pool", "new", pool, "--kind", "discourse", "--model", model, "--project", name]
     print(f"    {_green('mlx ' + ' '.join(cmd1))}")
     print(f"    {_green('mlx ' + ' '.join(cmd2))}")
     print()
@@ -9924,7 +9924,7 @@ def _paths_task_discourse_new() -> int:
         print(_red("  pool name required"))
         return 2
     model = _paths_ask("Model", "llama")
-    kind = _paths_ask("Kind (training/oracle/project/ad-hoc)", "training")
+    kind = _paths_ask("Kind (discourse/oracle/project/ad-hoc)", "discourse")
     print()
     cmd = ["discourse", "start", "--pool", pool, "--new",
            "--kind", kind, "--model", model, "--chat"]
@@ -10065,6 +10065,77 @@ def _paths_task_read_docs() -> int:
     return _paths_run_cmd_seq([["docs", sel]])
 
 
+def _paths_task_extract_lora() -> int:
+    """Distill a discourse pool's accumulated turns into a LoRA training run."""
+    print(_bold("── Extract a LoRA from a discourse session ──"))
+    print(_dim("  Stages a training run seeded by a pool's saved KV cache"))
+    print(_dim("  + the candidate turns queued by `mlx train-candidates`."))
+    print()
+
+    from mlx_mtp import pools as _pools_mod
+    from pathlib import Path as _P
+
+    names = _pools_mod.list_pools()
+    discourse_pools = [
+        n for n in names
+        if (_pools_mod.read(n) or {}).get("kind") in ("discourse", "training")
+    ]
+    if not discourse_pools and not names:
+        print(_dim("  no pools exist — first run 'Start a new discourse session'"))
+        return 0
+    candidates = discourse_pools or names
+    if not discourse_pools:
+        print(_dim("  (no discourse-kind pools — showing all pools)"))
+
+    print(_dim("  available pools:"))
+    for n in candidates:
+        cfg = _pools_mod.read(n) or {}
+        drv = _P(cfg.get("drive_path", ""))
+        state = "✓ on drive" if drv.exists() else "cold (no safetensors)"
+        kind = cfg.get("kind", "?")
+        print(f"    {_cyan(n)}  {_dim(f'({kind}, {state})')}")
+    print()
+
+    pool = _paths_ask("Pool to train from", candidates[0])
+    cfg = _pools_mod.read(pool)
+    if not cfg:
+        print(_red(f"  no such pool: {pool!r}"))
+        return 1
+
+    # Verify the two inputs the from-cache path needs: a drive safetensors + a
+    # candidates queue. Report the shortest-distance fix if either is missing.
+    queue = _P.home() / ".mlx" / "candidates.jsonl"
+    drive = _P(cfg.get("drive_path", ""))
+    problems: list[str] = []
+    if not drive.exists():
+        problems.append(f"pool has no saved safetensors at {drive}"
+                        f"  →  mlx pool save {pool}")
+    if not queue.exists() or queue.stat().st_size == 0:
+        problems.append(f"no training candidates at {queue}"
+                        "  →  mlx train-candidates --threshold 0.10")
+    if problems:
+        print(_yellow("  prerequisites missing:"))
+        for p in problems:
+            print(_dim(f"    - {p}"))
+        print()
+        if not _paths_confirm("Proceed anyway (will likely fail)?"):
+            return 1
+
+    iters = _paths_ask("Training iterations", "200")
+    launch = _paths_confirm("Launch training now (vs. dry-run — print command only)?")
+    cmd = ["train", "from-cache", str(drive), "--iters", iters]
+    if not launch:
+        cmd.append("--dry-run")
+    print()
+    print(_dim("  fine print:"))
+    print(f"    {_green('mlx ' + ' '.join(cmd))}")
+    print()
+    if not _paths_confirm():
+        print(_dim("  cancelled"))
+        return 0
+    return _paths_run_cmd_seq([cmd])
+
+
 _PATHS_TASKS = [
     ("Start a new discourse session",                _paths_task_discourse_new),
     ("Resume a discourse session",                   _paths_task_discourse_resume),
@@ -10072,6 +10143,7 @@ _PATHS_TASKS = [
     ("Save + park a pool (free memory)",             _paths_task_park_pool),
     ("Run many prompts in parallel (swarm)",         _paths_task_swarm),
     ("Add a context block",                          _paths_task_add_context),
+    ("Extract a LoRA from a discourse session",      _paths_task_extract_lora),
     ("Inspect everything right now",                 _paths_task_inspect),
     ("Show me the docs",                             _paths_task_read_docs),
 ]

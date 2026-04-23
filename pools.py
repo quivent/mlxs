@@ -26,7 +26,14 @@ _REG_DIR = Path.home() / ".mlx" / "pools"
 _DRIVE_DIR = Path("/Volumes/X10 Pro/mlx/pools")
 _HOME_DIR = Path.home() / ".mlx" / "pool-kv"
 
-POOL_KINDS = ("training", "oracle", "project", "ad-hoc")
+POOL_KINDS = ("discourse", "oracle", "project", "ad-hoc")
+# Back-compat: existing pools were written with kind="training" before the
+# rename. Normalize to "discourse" on read; accept on write.
+_KIND_ALIASES = {"training": "discourse"}
+
+
+def normalize_kind(k: str) -> str:
+    return _KIND_ALIASES.get(k, k)
 
 
 def registry_dir() -> Path:
@@ -62,9 +69,13 @@ def read(name: str) -> dict | None:
     if not p.exists():
         return None
     try:
-        return json.loads(p.read_text())
+        cfg = json.loads(p.read_text())
     except (OSError, json.JSONDecodeError):
         return None
+    # Normalize legacy kinds on read (training → discourse)
+    if "kind" in cfg:
+        cfg["kind"] = normalize_kind(cfg["kind"])
+    return cfg
 
 
 def write(name: str, cfg: dict) -> None:
@@ -81,6 +92,7 @@ def new_pool(name: str, *, kind: str = "ad-hoc", model: str = "",
     """
     if exists(name):
         raise FileExistsError(f"pool {name!r} already exists")
+    kind = normalize_kind(kind)
     if kind not in POOL_KINDS:
         raise ValueError(f"kind must be one of {POOL_KINDS}, got {kind!r}")
     ensure_dirs()
