@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mlxs"
+version = "0.1.0"
+description = "Qwen3.5-27B MTP speculative decoding on Apple Silicon (MLX)"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "mlx>=0.30",
+    "mlx-lm>=0.20",
+    "numpy",
+    "safetensors",
+]
+
+[project.optional-dependencies]
+server = ["fastapi", "uvicorn", "pydantic"]
+
+[project.scripts]
+mlx = "mlxs.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mlxs*"]
