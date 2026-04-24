@@ -1,0 +1,9 @@
+mlx>=0.30
+mlx-lm>=0.20
+numpy
+safetensors
+
+[server]
+fastapi
+uvicorn
+pydantic

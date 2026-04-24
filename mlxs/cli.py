@@ -5295,6 +5295,35 @@ def _build_develop_system_prompt(stale_warnings: list[str] | None = None) -> str
     return prompt
 
 
+def _develop_source_root() -> Path | None:
+    """Return the live mlxs source repo (editable install root), or None.
+
+    Walks up from this module looking for both pyproject.toml and .git/. The
+    editable install is the only configuration where both are present and the
+    develop toolkit can safely commit on a `mlx-develop/*` branch.
+    """
+    here = Path(__file__).resolve().parent  # .../mlxs/mlxs/
+    for cand in (here.parent, here):
+        if (cand / "pyproject.toml").exists() and (cand / ".git").exists():
+            return cand
+    return None
+
+
+def _develop_chdir_source() -> int | None:
+    """chdir into the mlxs source repo. Returns int exit code on failure, else None."""
+    src = _develop_source_root()
+    if src is None:
+        print(_red("[develop] mlxs source folder not found"), file=sys.stderr)
+        print(_dim("  develop requires an editable install with a live git tree:"))
+        print(_dim(f"    pip install -e <mlxs-repo>"))
+        return 1
+    cwd = Path.cwd().resolve()
+    if cwd != src:
+        print(_dim(f"[develop] cd → {src}"))
+        os.chdir(src)
+    return None
+
+
 def _develop_target(model: str, *, autostart: bool) -> tuple[str, int] | None:
     """Resolve the develop server, optionally starting it. Returns (host, port)."""
     target = _resolve_server(model)
@@ -5571,6 +5600,9 @@ def _cmd_develop(argv: list[str]) -> int:
     """`mlx develop` — self-development suite."""
     if argv and argv[0] in ("-h", "--help"):
         return _develop_overview(DEVELOP_DEFAULT_MODEL, autostart=False)
+    rc = _develop_chdir_source()
+    if rc is not None:
+        return rc
     if not argv:
         return _develop_overview(DEVELOP_DEFAULT_MODEL, autostart=True)
 
@@ -10053,6 +10085,67 @@ def _paths_run_cmd_seq(cmds: list[list[str]]) -> int:
     return 0
 
 
+def _paths_pick_contexts(default_selected: list[str] | None = None) -> list[str] | None:
+    """Render every available context as a numbered toggle list.
+
+    Selection order is preserved — that order becomes the stack order, which
+    matters for the `behavioral-blocks-last` cross-check. Returns the ordered
+    list of selected names; empty list means "no stack". Returns None on abort.
+    """
+    from mlxs import context as _ctx_m
+    avail = [p.stem for p in _ctx_m.list_contexts()]
+    if not avail:
+        print(_dim("  no contexts available — see `mlx context add NAME`"))
+        return []
+
+    order: list[str] = [n for n in (default_selected or []) if n in avail]
+
+    def _render() -> None:
+        print()
+        print(_dim("  contexts (toggle by #; selection order = stack order):"))
+        for i, name in enumerate(avail, 1):
+            if name in order:
+                pos = order.index(name) + 1
+                mark = _green(f"[{pos}]")
+            else:
+                mark = _dim("[ ]")
+            print(f"    {mark} {_cyan(str(i).rjust(2))}  {name}")
+        if order:
+            print(_dim("  stack: ") + " → ".join(_cyan(n) for n in order))
+        else:
+            print(_dim("  stack: (empty)"))
+
+    while True:
+        _render()
+        try:
+            raw = input("  toggle # (Enter to confirm, q to abort): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        if not raw:
+            return order
+        if raw.lower() in ("q", "quit", "abort"):
+            return None
+        bad = False
+        for tok in raw.replace(",", " ").split():
+            if not tok.isdigit():
+                print(_red(f"  not a number: {tok}"))
+                bad = True
+                continue
+            idx = int(tok) - 1
+            if not (0 <= idx < len(avail)):
+                print(_red(f"  out of range: {tok}"))
+                bad = True
+                continue
+            n = avail[idx]
+            if n in order:
+                order.remove(n)
+            else:
+                order.append(n)
+        if bad:
+            continue
+
+
 def _paths_task_new_project() -> int:
     print(_bold("── Set up a new project ──"))
     print(_dim("  A project ties a model + context stack + KV pool together."))
@@ -10063,7 +10156,12 @@ def _paths_task_new_project() -> int:
         print(_red("  project name required"))
         return 2
     model = _paths_ask("Model alias/path", "llama")
-    stack_s = _paths_ask("Context stack (comma-separated)", "llama-local")
+    default_stack = "llama-local" if model.lower().startswith("llama") else ""
+    selected = _paths_pick_contexts([default_stack] if default_stack else [])
+    if selected is None:
+        print(_dim("  cancelled"))
+        return 0
+    stack_s = ",".join(selected)
     pool = _paths_ask("Pool name", f"{name}-kv")
     print()
     print(_dim("  fine print:"))
@@ -10099,15 +10197,12 @@ def _paths_task_discourse_new() -> int:
     if draft:
         ndt = _paths_ask("Draft lookahead (--num-draft-tokens)", "4")
     # Context stack — inject from creation so chat doesn't fall back to default.
-    from mlxs import context as _ctx_m
     default_stack = "llama-local" if model.lower().startswith("llama") else ""
-    avail = [p.stem for p in _ctx_m.list_contexts()]
-    if default_stack and default_stack not in avail:
-        default_stack = ""
-    stack_hint = _paths_ask(
-        "Context stack (comma-separated; blank = no stack; '-' = keep current)",
-        default_stack,
-    )
+    selected = _paths_pick_contexts([default_stack] if default_stack else [])
+    if selected is None:
+        print(_dim("  cancelled"))
+        return 0
+    stack_hint = ",".join(selected)
     print()
     # Pool-new step (if we're going to stash draft config, we have to create
     # the pool ourselves so we can pass --draft-model). Then discourse start

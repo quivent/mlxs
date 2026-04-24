@@ -1,0 +1,14 @@
+Metadata-Version: 2.4
+Name: mlxs
+Version: 0.1.0
+Summary: Qwen3.5-27B MTP speculative decoding on Apple Silicon (MLX)
+License: Apache-2.0
+Requires-Python: >=3.10
+Requires-Dist: mlx>=0.30
+Requires-Dist: mlx-lm>=0.20
+Requires-Dist: numpy
+Requires-Dist: safetensors
+Provides-Extra: server
+Requires-Dist: fastapi; extra == "server"
+Requires-Dist: uvicorn; extra == "server"
+Requires-Dist: pydantic; extra == "server"

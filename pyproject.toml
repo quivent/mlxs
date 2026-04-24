@@ -20,6 +20,7 @@ server = ["fastapi", "uvicorn", "pydantic"]
 
 [project.scripts]
 mlx = "mlxs.cli:main"
+mlxs = "mlxs.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
