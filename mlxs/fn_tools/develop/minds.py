@@ -1,6 +1,6 @@
 """Brilliant minds corpus access.
 
-Reads from ~/benchmarks/Work/brilliant_minds/minds/ — 81 historical figures,
+Reads from ~/benchmarks/Work/brilliant_minds/minds/ — 85 historical figures,
 each with an IDENTITY.md and optional research_philosophy.md / research_papers.md.
 
 Returned content is intended for injection as a system message to activate

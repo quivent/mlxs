@@ -1,462 +1,543 @@
 # mlxs — Manual Usage Guide
 
-This document patches the gaps in the system. Where the code has bugs or missing sections,
-this guide provides the working commands and workarounds.
+*Updated 2026-04-24. Active target: Llama-3.3-70B on :8081.*
+*Where this guide says `mlx serve qwen` or recommends MTP flags, that is historical. Llama is the lane.*
 
 ---
 
 ## Table of Contents
 
-1. [Quick Start](#1-quick-start)
+1. [What Changed in This Upgrade](#1-what-changed)
 2. [Serving a Model](#2-serving-a-model)
 3. [Chatting with a Model](#3-chatting-with-a-model)
-4. [Chat Wizard](#4-chat-wizard)
-5. [Speculative Decoding / MTP](#5-speculative-decoding--mtp)
-6. [Context Management](#6-context-management)
-7. [The .mind Database](#7-the-mind-database)
-8. [Tools in Chat](#8-tools-in-chat)
-9. [The TUI Dashboard](#9-the-tui-dashboard)
-10. [Develop Toolkit](#10-develop-toolkit)
-11. [Minds Personas](#11-minds-personas)
-12. [Memory Management](#12-memory-management)
-13. [Known Issues and Workarounds](#13-known-issues-and-workarounds)
-14. [20 Examples](#14-20-examples)
+4. [Context and Stack Management](#4-context-and-stack-management)
+5. [Pool and Discourse Lifecycle](#5-pool-and-discourse-lifecycle)
+6. [Projects and Profiles](#6-projects-and-profiles)
+7. [Daemon Ecosystem: Watchdog, Heartbeat, Health](#7-daemon-ecosystem)
+8. [Shutdowns, Postmortem, Crash Diagnostics](#8-shutdowns-and-postmortem)
+9. [Signals and Zones](#9-signals-and-zones)
+10. [Train Pipeline (LoRA)](#10-train-pipeline)
+11. [Swarm and Oracle Queries](#11-swarm-and-oracle)
+12. [Self-Modification: Develop Toolkit](#12-develop-toolkit)
+13. [Minds Personas](#13-minds-personas)
+14. [TUI Dashboard](#14-tui-dashboard)
+15. [Proxy and Remote Access](#15-proxy-and-remote-access)
+16. [Complete Command Reference](#16-complete-command-reference)
+17. [Known Issues and Workarounds](#17-known-issues-and-workarounds)
+18. [Key Paths](#18-key-paths)
 
 ---
 
-## 1. Quick Start
+## 1. What Changed
 
-```bash
-# Serve Qwen and drop into Claude Code using it as backend
-mlx code qwen
+The system went through a significant upgrade. Here is what is new or substantially different.
 
-# Serve Qwen and chat in the terminal
-mlx serve qwen && mlx chat qwen
+**Daemon ecosystem** — Three new background processes that were previously absent:
+- `watchdog` — restarts crashed servers automatically (crash-loop protected)
+- `heartbeat` — continuous pre-mortem sampler; records last ~1 min before any death
+- `health` — unified scanner: ghost processes, memory pressure, silent crashes
 
-# Guided wizard: pick model, start server, enter chat
-mlx wizard
+**Shutdown accounting** — Every server start, stop, signal, crash, and exit is now logged to `~/.mlx/logs/shutdown.jsonl`. `mlx shutdowns` reads it. `mlx postmortem <port>` assembles the full forensic dump for a death event including the pre-mortem heartbeat samples.
 
-# Open the live dashboard
-mlx tui
-```
+**macOS notifications** (`notify.py`) — Silent deaths now surface as banners. Gate with `MLX_NOTIFY=0` for headless.
 
-Model aliases: `qwen`, `llama`, `huihui`, `qwen-draft`, `llama-small`
+**Hofstadter tools** — Two new develop-toolkit tools:
+- `hofstadter` (modes: `loops`, `mirror`, `analogy`) — strange-loop analysis; detects self-reference density, doc↔code drift, and parallel structure across modules.
+- `hofstadter_forge` — scaffolds new tools, contexts, and registrations along the existing codebase grain; handles all the boring filesystem decisions.
+
+**Phase-lock experiment** — Scaffolded at `scripts/phase_lock_probe.py` + `docs/phase_lock.md`. Run it: `python3 scripts/phase_lock_probe.py --iters 16 --out /tmp/phase_lock.jsonl`.
+
+**TUI refactored** — TUI moved from `tui.py` → `tui/` directory. Backup at `tui.py.bak`.
+
+**New top-level commands** (not in the prior manual):
+`start`, `restart`, `heal`, `health`, `shutdowns`, `postmortem`, `heartbeat`, `watchdog`, `cache`, `capacity`, `signals`, `zones`, `train`, `train-candidates`, `swarm`, `discourse`, `pool`, `pools`, `project`, `profiles`, `sessions`, `legacy`, `companion`, `precontext`, `execute`, `remote`, `tunnel`, `manifest`, `self`, `diagnose`, `use`, `paths`, `work`
+
+**Llama as active target** — Qwen/MTP is dormant. All serve defaults and recommendations point at Llama-3.3-70B. Classical spec-decode (`--spec-decode llama-small`) replaces MTP for speculative decoding.
 
 ---
 
 ## 2. Serving a Model
 
-### Basic serve
+### Start a server
 
 ```bash
-mlx serve qwen          # Qwen3.5-27B 4-bit, MTP enabled, port 8080 (or next free)
-mlx serve llama         # Llama-3.3-70B 4-bit, MTP enabled
-mlx serve huihui        # Qwen3.5-27B abliterated (no refusals)
+mlx serve llama          # Llama-3.3-70B 4-bit, port 8081 (or next free)
+mlx serve qwen           # Qwen3.5-27B 4-bit, MTP enabled (dormant path)
+mlx serve llama --spec-decode llama-small   # classical speculative decoding
+mlx serve llama --port 8085 --fg            # pin port, foreground (blocks)
+mlx serve llama --dry                       # show plan without launching
+mlx serve llama --force                     # bypass memory guard
 ```
 
-### Port control
+Model aliases: `llama`, `llama-small`, `llama-tiny`, `qwen`, `huihui`, `qwen-draft`, `qwen-tiny`
+
+### Idempotent start and restart
 
 ```bash
-mlx serve qwen --port 8001       # pin to port 8001
-mlx serve qwen --port 8001 --fg  # foreground (blocks terminal)
+mlx start llama          # ensure llama is up; no-op if already running
+mlx restart llama        # stop if running, then start; safe to retry
 ```
 
-The server auto-selects the next free port in `[requested, requested+20)` if the
-requested port is taken. Use `mlx status` to see what landed.
+### Profiles
 
-### Prewarm phases
-
-The server logs its startup phases; `mlx serve` tails them until ready:
-
-```
- • loading weights          (~5s)
- • kernels compiled         (~18s)
- • MTP bank ready           (~42s)
- • warmup done              (~60s)   ← HTTP server accepts connections
-```
-
-**There is no user flag to skip or accelerate prewarm.** The warmup compiles Metal
-kernels and pre-fills the speculative draft bank. On subsequent launches the kernel
-cache is warm and prewarm is faster.
-
-To watch prewarm manually on a background server:
+Profiles bundle a model alias with a set of flags (port, context, MTP settings, etc.) under a named config.
 
 ```bash
-mlx serve qwen
-tail -f ~/.mlx/logs/serve-qwen.log
+mlx profiles list                          # list all profiles
+mlx profiles show llama-default            # show a profile
+mlx serve --profile llama-default          # launch using a profile
 ```
 
-### Dry run (see the plan without launching)
+### Stop
 
 ```bash
-mlx serve qwen --dry
+mlx stop llama
+mlx stop 8081
+mlx stop --all
+mlx stop --all --kill      # SIGKILL if stop hangs
 ```
 
-### Memory guard
-
-The server estimates model memory and blocks if it exceeds 90% of available RAM.
-Override with:
+### Status
 
 ```bash
-mlx serve llama --force       # bypass guard
-MLX_FORCE=1 mlx serve llama  # equivalent env var
-```
-
-### Stop a server
-
-```bash
-mlx stop qwen          # by alias
-mlx stop 8001          # by port
-mlx stop --all         # stop everything
-mlx stop --all --kill  # SIGKILL (use if stop hangs)
+mlx status                 # banner + running servers
+mlx servers                # one line per server, no banner (scriptable)
+mlx server llama           # detail view for one server
 ```
 
 ---
 
 ## 3. Chatting with a Model
 
-### Basic chat
+### Basic
 
 ```bash
-mlx chat qwen                     # chat against running qwen server
-mlx chat llama                    # chat against running llama server
-mlx chat 8001                     # chat by port number
+mlx chat llama
+mlx chat 8081
+mlx chat llama --context llama-local
+mlx chat llama --context llama-local,llama-develop    # compose contexts
+mlx chat llama --system "terse unix assistant"
+mlx chat llama --max-tokens 2048
+mlx chat llama --execute                             # cooperative grammar — the way
 ```
 
-If no server is running for the alias, chat auto-starts one and waits for warmup.
+Auto-starts the server if not running.
 
-### With a context block
+> **Note (2026-04-24):** `--tools` and `--soft-tools` were removed from `mlx chat`/`mlx query`. The OpenAI schema-tool register is poison on this system. Use `--execute` and write commands in backticks; the model never emits a `tool_calls` JSON object. See LLAMA.md → Operational Invariant 7.
+
+### Execute mode
 
 ```bash
-mlx chat qwen --context manifest          # prepend manifest.md as system message
-mlx chat qwen --context llama-local       # prepend llama identity context
-mlx chat qwen --context manifest,llama-develop   # compose multiple contexts
+mlx chat llama --execute
 ```
 
-### With a raw system message
+After each reply a menu appears. Backtick-quoted commands in the model's reply surface as one-key picks (`s1`, `s2`, ...). Josh picks a command; the output flows back as the next turn. Natural turn-taking, no schema.
+
+### One-shot query
 
 ```bash
-mlx chat qwen --system "You are a terse UNIX assistant."
-```
-
-### Control token budget
-
-```bash
-mlx chat qwen --max-tokens 512     # limit reply length
-mlx chat qwen --max-tokens 4096    # allow longer replies
-```
-
-Context window usage is shown after each reply:
-
-```
-ctx [████████░░░░░░░░░░░░░░░░░░░░] 4,211 / 32,768 (13%)
-```
-
-Color: green < 50%, yellow 50–80%, red > 80%.
-
-### With tools enabled (filesystem access)
-
-```bash
-mlx chat qwen --tools              # model can call ls/find/grep/read/write/chat
+mlx query llama "summarize this" --json
+mlx query llama "refactor this" --system "Python expert. Code only." --max-tokens 512
 ```
 
 ### In-chat commands
 
 | Command | Effect |
-|---------|--------|
-| `/clear` | Reset conversation (keep system message) |
+|---|---|
+| `/clear` | Reset history, keep system prompt |
 | `/save FILE` | Write full transcript to FILE |
-| `exit` or `quit` | Exit chat |
-| `Ctrl-C` / `Ctrl-D` | Exit chat |
+| `exit` / `quit` / `Ctrl-D` | Exit |
+
+### Context bar
+
+```
+ctx [████░░░░░░░░░░░░] 4,211 / 131,072 (3%)
+```
+
+Green < 50%, yellow 50–80%, red > 80%. Only appears in `mlx chat`, not in develop chat or TUI overlay.
 
 ---
 
-## 4. Chat Wizard
+## 4. Context and Stack Management
 
-An interactive wizard that asks which model to use, confirms server state, and drops
-you into chat. Use this when you don't want to remember flags.
+Contexts are markdown files prepended as system messages. They live at:
+- Bundled: `mlxs/contexts/*.md` (ships with repo)
+- User: `~/.mlx/mind/contexts/*.md` (your additions)
+
+### Commands
 
 ```bash
-mlx wizard
+mlx context list                    # all available contexts
+mlx context show llama-local        # print one context
+mlx context add mycontext           # opens $EDITOR with template
+mlx context default llama-local     # set default (used when no --context)
+mlx context default                 # clear default
+mlx context inject manifest         # print composed text (useful for piping)
+mlx context stack                   # show live stack with measured token totals ← SOURCE OF TRUTH
+mlx context stack add manifest      # add a context to the global stack
+mlx context stack remove manifest   # remove from stack
 ```
 
-The wizard:
-1. Lists running servers
-2. If none: offers to start one (pick alias from menu)
-3. Asks for an optional context block
-4. Asks for max-tokens (default 1024)
-5. Starts chat
+### Precontext
 
-If you know what you want, skip the wizard — `mlx serve qwen && mlx chat qwen` is faster.
+A persistent always-on prefix injected before every system prompt, regardless of stack.
+
+```bash
+mlx precontext set "You are terse. No preamble."   # set precontext
+mlx precontext show                                 # view current
+mlx precontext clear                                # remove
+mlx precontext build                                # auto-generate from current state
+```
+
+### Stack invariant
+
+`mlx context stack` is always right. LLAMA.md and other docs describing the stack are snapshots and may be stale. Run the command; trust the output.
 
 ---
 
-## 5. Speculative Decoding / MTP
+## 5. Pool and Discourse Lifecycle
 
-### MTP (default — Qwen models)
+**Pool** = named KV cache, persisted as `.safetensors` on drive.
+**Session** = conversation text history (JSON).
+**Pool ≠ Session**: session is what was said; pool is the computed KV for that text.
 
-MTP uses Qwen3.5's built-in draft heads to speculate `N` tokens per step. It is on
-by default for `qwen` and `huihui`.
-
-```bash
-# Default MTP settings (applied automatically):
-mlx serve qwen \
-  --mtp-heads 5 \
-  --mtp-chain 5 \
-  --mtp-conf-threshold 0.6 \
-  --mtp-sigma-step 0.005
-```
-
-**Tuning tips:**
-- Increase `--mtp-chain` (up to 8) for longer drafts at the cost of more rollbacks
-- Lower `--mtp-conf-threshold` (try 0.4) to accept drafts more aggressively
-- `--mtp-heads 1` disables the sibling bank (pure single-head MTP)
+### Start a discourse session
 
 ```bash
-# Aggressive drafting
-mlx serve qwen --mtp-chain 8 --mtp-conf-threshold 0.4
-
-# Conservative (fewer rollbacks, lower peak speed)
-mlx serve qwen --mtp-chain 3 --mtp-conf-threshold 0.75
-
-# Disable MTP entirely
-mlx serve qwen --no-mtp
+mlx discourse start --pool research --new --chat     # create pool, open chat
+<Ctrl-D>
+mlx discourse stop --pool research --park            # save KV + evict from LRU
 ```
 
-### Classical speculative decoding (Llama)
-
-Llama does not have built-in MTP heads. Use a separate draft model:
+Resume later (warm cache hits from last time):
 
 ```bash
-mlx serve llama --spec-decode llama-small
-mlx serve llama --draft-model llama-small    # same flag, alternate spelling
+mlx discourse start --pool research --chat
 ```
 
-`llama-small` = Llama-3.2-3B 4-bit. The draft model runs alongside the main model
-and proposes tokens verified by the larger model in a single forward pass.
-
-### Disable speculative decoding
+### Pool commands
 
 ```bash
-mlx serve qwen --no-mtp          # MTP off, stock mlx-lm generation
-mlx serve llama                  # no --spec-decode = no classical spec decode
+mlx pool list                          # all pools: tokens, kind, last-active
+mlx pool info research                 # detail on one pool
+mlx pool activate research             # load KV back into LRU
+mlx pool park research                 # save + evict from LRU
+mlx pool autosave start                # start autosave daemon (background)
 ```
 
-### Extract MTP weights (first time only, Qwen3.5-27B)
+### Pool autosave
 
-MTP weights ship inside the Qwen checkpoint. Extract them once:
+Background daemon that periodically re-saves any activated pool whose drive copy predates its last activation.
 
 ```bash
-mlx extract
-# Writes: mtp_weights.safetensors in working directory
+mlx pool autosave start
+mlx pool autosave stop
+mlx pool autosave status
 ```
 
-The server finds them automatically if they are in the checkpoint directory.
-Pass a custom path with:
+### Pool kinds
+
+| Kind | Use case |
+|---|---|
+| `discourse` | Persistent conversation. start/stop lifecycle. |
+| `oracle` | Minimal context, prefix-shareable for `mlx swarm`. |
+| `project` | Linked to a named project. |
+| `ad-hoc` | Label only; no special behavior. |
+
+### Legacy / sessions
 
 ```bash
-mlx serve qwen --weights /path/to/mtp_weights.safetensors
-```
-
-### Check speculation stats
-
-```bash
-mlx log qwen         # tail server log, shows per-request draft stats
-mlx log qwen -f      # follow (streaming)
-```
-
-Look for lines like:
-```
-draft=4/5 accepted  rollback=1  tok/s=47.3
-```
-
----
-
-## 6. Context Management
-
-Contexts are markdown files prepended as system messages. They live in:
-
-| Location | Purpose |
-|----------|---------|
-| `src/mlxs/contexts/` | Bundled (ships with repo) |
-| `~/.mlx/mind/contexts/` | Your additions and overrides |
-
-### List available contexts
-
-```bash
-mlx context list
-```
-
-### Show a context
-
-```bash
-mlx context show manifest
-mlx context show llama-local
-```
-
-### Set a default context (used when no --context is specified)
-
-```bash
-mlx context default manifest
-mlx context default          # clear default
-```
-
-### Add a new context
-
-```bash
-mlx context add mycontext    # opens $EDITOR with a template
-```
-
-### Compose multiple contexts into one message
-
-```bash
-mlx chat qwen --context manifest,llama-local
-mlx chat qwen --context llama-develop,manifest-full
-```
-
-Order matters: contexts are joined with `\n\n---\n\n` separators.
-
-### Inject a context into the system message
-
-```bash
-mlx context inject manifest   # prints composed text (useful for piping)
+mlx sessions list                      # all saved conversation sessions
+mlx sessions show research             # view session content
+mlx legacy preserve <name>             # freeze a session for long-term storage
+mlx legacy resume <name>               # re-activate from a legacy session
 ```
 
 ---
 
-## 7. The .mind Database
+## 6. Projects and Profiles
 
-The `.mind/` directory at the repo root is the intended central database. It is
-currently empty. The user-facing equivalent is `~/.mlx/mind/` which is populated
-by `mlx mind` commands.
-
-### Namespaces
-
-```
-chats/       saved conversations
-contexts/    context blocks
-docs/        documents written for/by specific minds
-protocols/   behavioral procedures
-doctrines/   persistent beliefs
-notes/       ad-hoc notes
-minds/       local brilliant minds extensions
-tools/       user LLM-callable tool files
-```
-
-### Basic operations
+**Project** = named bundle of (model, context stack, optional linked pool).
 
 ```bash
-mlx mind list                          # list all namespaces and file counts
-mlx mind list --namespace notes        # list files in one namespace
-mlx mind read --namespace notes --name ideas
-mlx mind write --namespace notes --name ideas --content "my note"
-mlx mind append --namespace notes --name ideas --content "more text"
-mlx mind delete --namespace notes --name ideas
-mlx mind search --query "speculative decoding"
+mlx project create myproject --model llama --pool research
+mlx project list
+mlx project resume myproject            # apply stack + activate pool
+mlx project status myproject
 ```
 
-### Save a conversation
+**Profile** = named server launch config (flags and model).
 
 ```bash
-mlx mind write --namespace chats --name "qwen-2024-04-22" --content "$(cat transcript.txt)"
-```
-
-### Package your mind for use as bundled context
-
-```bash
-mlx mind package    # bundles ~/.mlx/mind into src/mlxs/mind/ (bundled slot)
-```
-
-Bundled minds ship with the repo and are available to anyone running the project.
-
-### Root path
-
-```bash
-mlx mind root       # prints ~/.mlx/mind/
+mlx profiles list
+mlx profiles create llama-code --model llama --port 8081 --context llama-develop
+mlx serve --profile llama-code
 ```
 
 ---
 
-## 8. Tools in Chat
+## 7. Daemon Ecosystem
 
-Tools give the model filesystem and network capabilities during a chat session.
-Enabled with `--tools`.
+Three new background daemons handle fleet resilience.
 
-### Available tools
+### Watchdog
 
-| Tool | What it does |
-|------|-------------|
-| `ls` | List directory contents |
-| `find` | Find files by glob pattern |
-| `grep` | Search file contents with regex |
-| `read` | Read a text file (supports offset + limit) |
-| `write` | Write or append to a text file |
-| `chat` | Route a prompt to the running local MLX/llama.cpp server |
-
-### The `chat` tool (routes to local server)
-
-When the model has `--tools`, it can call `chat` to route a sub-query to the running
-server. This is useful for self-querying, chain-of-thought offloading, or asking a
-second model a question.
+Self-healing daemon. Monitors `shutdown.jsonl` for `disappeared` events. On detection:
+1. Looks up the profile the dead server was launched with.
+2. Checks crash-loop counter (max 3 restarts in 300 s).
+3. Restarts detached or quarantines the alias (30 min lockout).
+4. Logs every decision to `~/.mlx/logs/watchdog.jsonl`.
 
 ```bash
-mlx chat qwen --tools
-# Model can now call: {"name": "chat", "arguments": {"prompt": "..."}}
-# Discovers server at port 8001 first, then scans running processes, then falls back
+mlx watchdog start          # start daemon
+mlx watchdog stop           # stop daemon
+mlx watchdog status         # is it running?
+mlx watchdog tail           # tail the decision log
 ```
 
-Target a specific port from within the model's tool call:
+### Heartbeat
 
-```json
-{"name": "chat", "arguments": {"prompt": "summarize this", "port": 8082}}
-```
+Continuous pre-mortem sampler. Appends one JSON line per 5 s to `~/.mlx/logs/heartbeat.jsonl` (rolling 720 lines = ~1 hour). Each line captures:
+- port / pid / alias
+- per-process RSS
+- system-wide wired/free/pressure from vm_stat
+- iogpu wired cap
+- per-server `/health` reachability
+- per-server `/v1/cache/status` (KV growth trajectory)
 
-### Add your own contrib tools
-
-Drop a `.py` file in `src/mlxs/fn_tools/contrib/`. It must define a `TOOL` variable:
-
-```python
-from mlxs.fn_tools import Tool
-
-def _handler(x: str) -> dict:
-    return {"result": x.upper()}
-
-TOOL = Tool(
-    name="shout",
-    description="Uppercase a string.",
-    parameters={
-        "type": "object",
-        "properties": {"x": {"type": "string", "description": "Text to shout."}},
-        "required": ["x"],
-    },
-    handler=_handler,
-)
-```
-
-Personal tools go in `~/.mlx/mind/tools/` (no repo change needed).
-
-### List all tools
+When a server disappears, the last ~12 heartbeat samples (last minute of life) are attached to the `disappeared` event as `premortem`.
 
 ```bash
-mlx tools                          # list names + descriptions
-mlx tools chat --schema            # show JSON schema for one tool
-mlx tool run --name chat --prompt "hello"   # call a tool directly
+mlx heartbeat start         # start standalone daemon
+mlx heartbeat stop
+mlx heartbeat status
+mlx heartbeat tail          # stream live samples
+```
+
+### Health
+
+Unified scanner: side-effect-free, JSON-serializable output. Three sub-scanners:
+- `scan_ghosts()` — pidfiles/lsof/ps/shutdown.jsonl cross-check
+- `scan_pressure()` — unified memory / wired / swap / per-server RSS
+- `scan_recent_crashes()` — shutdown.jsonl + stderr log evidence
+
+Severity: `ok` | `warn` | `crit`
+
+```bash
+mlx health                  # full report (ghosts + pressure + crashes)
+mlx health log              # append current health snapshot to health.jsonl
+mlx health watch            # repeat on interval
+mlx health fix              # kill ghosts, clear stale pidfiles
+```
+
+### Heal
+
+Upward fleet restore: diagnose, restart backends, start watchdog if down.
+
+```bash
+mlx heal                    # auto-diagnose and repair common failures
+mlx heal --dry              # show what it would do
 ```
 
 ---
 
-## 9. The TUI Dashboard
+## 8. Shutdowns and Postmortem
+
+### Shutdown log
+
+Every lifecycle event — `started`, `requested`, `signal`, `exited`, `crash` — is appended to `~/.mlx/logs/shutdown.jsonl`. Written by both the server and the CLI.
 
 ```bash
-mlx tui                  # open dashboard
-mlx tui --refresh 5      # refresh every 5 seconds (default: 3)
+mlx shutdowns               # last 10 shutdown events (all servers)
+mlx shutdowns --port 8081   # events for one server
+mlx shutdowns --tail 20     # more rows
+```
+
+### Postmortem
+
+Full forensic dump for a specific server death. Correlates: shutdown events, heartbeat pre-mortem, stderr log evidence, memory snapshot at time of death.
+
+```bash
+mlx postmortem 8081         # dump by port
+mlx postmortem llama        # dump by alias (finds most recent)
+```
+
+### Self-diagnosis
+
+```bash
+mlx self                    # system self-report: versions, paths, running servers
+mlx diagnose                # deep diagnostic: look for config problems
+mlx capacity                # memory capacity analysis: what fits, what doesn't
+```
+
+---
+
+## 9. Signals and Zones
+
+The server exposes 9 forward-pass signal arrays per token when started with `--socratic`. These are per-request internals: layer stats, attention stats, residual stats, gate stats, RMSNorm stats, q_proj stats, logit lens, entropy lens, spectral stats.
+
+```bash
+mlx serve llama --socratic            # required: enables signal emission
+mlx signals                           # probe a live --socratic server; print all 9 arrays
+mlx signals --port 8081 --prompt "hi" # with a specific prompt
+mlx zones                             # 5-zone neurotransmitter-analog map (GLU/GABA/ACh/NE/DA)
+```
+
+### Zones
+
+The 5 zones map layer ranges to neurotransmitter analogs. Useful for characterizing per-prompt response patterns (which layers are "excited", which are quiescent).
+
+### Train candidates
+
+High-DA turns (dopamine-analog above threshold) are queued for LoRA training.
+
+```bash
+mlx train-candidates                  # queue high-DA turns from current session
+mlx train-candidates --threshold 0.6  # custom DA threshold
+```
+
+---
+
+## 10. Train Pipeline
+
+LoRA extraction seeded by pool KV and the candidate queue.
+
+```bash
+mlx train apply                       # drain candidates.jsonl into a LoRA run (dry-run by default)
+mlx train apply --wet                 # actually run training
+mlx train from-cache <safetensors>    # seed directly from a pool's KV file
+```
+
+The train pipeline is experimental. `dry-run by default` means it prints the training config without running it. Pass `--wet` to execute.
+
+---
+
+## 11. Swarm and Oracle
+
+Fan-out parallel prompts against an oracle pool. All workers share the pool's KV prefix (cache hits on everything in the pool).
+
+```bash
+mlx swarm --pool oracle --prompt "question" --n 8   # 8 parallel queries
+mlx swarm --pool oracle --file prompts.txt           # prompts from file
+```
+
+### Build an oracle pool
+
+```bash
+mlx discourse start --pool oracle --new              # create the pool
+# Have a short seeding conversation to fill the KV prefix
+<Ctrl-D>
+mlx discourse stop --pool oracle --park              # park it
+mlx swarm --pool oracle --prompt "q1" --n 16         # fan out
+```
+
+---
+
+## 12. Develop Toolkit
+
+The develop toolkit gives a running model access to its own codebase for self-modification.
+
+```bash
+mlx develop chat            # interactive session with full toolkit
+mlx develop status          # branch, dirty state, active tasks
+mlx develop toolkit         # list available tools
+mlx develop reset           # return to original branch; preserve safety branch
+```
+
+`mlx develop chat` refuses a dirty working tree. Stage or stash first, or `--accept-dirty`.
+
+All commits land on `mlx-develop/*`. Never on `main`.
+
+### Available develop tools
+
+| Tool | Purpose |
+|---|---|
+| `explore` | Project structure, file counts, git log |
+| `explain` | Read code with surrounding context |
+| `suggest` | Read + blame summary for improvement ideas |
+| `debug` | Grep-based evidence collection |
+| `commit` | Safe commit on safety branch |
+| `tasks` | Persistent task list (CRUD) |
+| `discourse` | Query any running local model with optional persona |
+| `converse` | Structured multi-turn dialogue between two model/persona configs |
+| `shannon` | Information-theoretic code analysis: signal/noise, entropy, MDL |
+| `hofstadter` | Strange-loop analysis: self-reference, doc↔code drift, isomorphic structure |
+| `hofstadter_forge` | Scaffold + wire new tools/contexts along existing codebase grain |
+| `minds` | Load any of 85 historical figures as injectable system context |
+| `mind` | Read/write persistent memory database at `~/.mlx/mind/` |
+| `context_sync` | Diff or patch a context/docs file against live codebase state |
+
+### Hofstadter tool modes
+
+```
+hofstadter mode=loops [narrate=true]    # scan for self-reference sites
+hofstadter mode=mirror                  # doc↔code drift detection
+hofstadter mode=analogy                 # isomorphic structures across modules
+```
+
+### Hofstadter forge operations
+
+```
+hofstadter_forge op=pattern kind=develop_tool           # describe existing convention
+hofstadter_forge op=scaffold kind=develop_tool name=foo # create stub file
+hofstadter_forge op=wire kind=develop_tool name=foo     # add registration entry
+hofstadter_forge op=add kind=develop_tool name=foo      # scaffold + wire in one call
+hofstadter_forge op=edit file=cli.py old="x" new="y"    # surgical anchor edit (unique match required)
+```
+
+---
+
+## 13. Minds Personas
+
+85 historical figures available as injectable system messages.
+
+```bash
+mlx minds list
+mlx minds show shannon
+mlx minds chat shannon                        # core depth (default)
+mlx minds chat feynman --depth full           # IDENTITY.md + philosophy + papers
+mlx minds query shannon "what is entropy"     # one-shot
+mlx minds converse shannon feynman "entropy" --rounds 3
+mlx minds converse shannon feynman "topic" --model-a llama --model-b qwen
+```
+
+### Depth levels
+
+| Depth | Loaded |
+|---|---|
+| `activation` | First 40 lines of IDENTITY.md (fast) |
+| `core` (default) | Full IDENTITY.md |
+| `full` | IDENTITY.md + research_philosophy.md + research_papers.md |
+
+### Corpus path resolution
+
+`$MLX_MINDS_ROOT` → `<repo>/minds/` → `~/benchmarks/Work/brilliant_minds`
+
+If none exist, minds commands fail silently. Set `MLX_MINDS_ROOT` to fix.
+
+### Companion mode
+
+Keeps a mind persona alive across a long session, injecting it on every turn.
+
+```bash
+mlx companion shannon --chat            # open chat with Shannon as persistent companion
+mlx companion list                      # list companion configs
+```
+
+---
+
+## 14. TUI Dashboard
+
+```bash
+mlx tui
+mlx tui --refresh 2
 ```
 
 ### Panels
 
 | Panel | Shows |
-|-------|-------|
-| SERVERS | Running servers: port, model, RSS, % memory, uptime |
+|---|---|
+| SERVERS | Running servers: port, model, RSS, memory %, uptime |
 | MEMORY | System / MLX / wired memory with usage bars |
 | TASKS | Active develop tasks (top 5) |
 | CONTEXTS | Checkbox list + live markdown preview |
@@ -464,380 +545,253 @@ mlx tui --refresh 5      # refresh every 5 seconds (default: 3)
 ### Key bindings
 
 | Key | Action |
-|-----|--------|
-| `↑ ↓` or `j k` | Navigate sidebar |
+|---|---|
+| `↑ ↓` / `j k` | Navigate sidebar |
 | `Tab` | Switch focus: sidebar ↔ contexts panel |
 | `Enter` | Launch selected command / enter chat |
-| `Space` | Toggle context checkbox (contexts panel) |
-| `PgUp / PgDn` | Scroll servers or context preview |
+| `Space` | Toggle context checkbox |
+| `PgUp / PgDn` | Scroll |
 | `r` | Force refresh |
-| `q` or `Ctrl-C` | Quit |
-
-### Sidebar sections
-
-**Run:** chat, develop, serve, generate
-**Manage:** status, stop, server, log, models, model, context, memory, remote, tunnel
-**Develop:** benchmark, tools, tool, minds, manifest, optimizations, docs
+| `q` / `Ctrl-C` | Quit |
 
 ### In-TUI chat
 
-Select `chat` and press Enter. A chat overlay appears embedded in the terminal — no
-subprocess, no screen flicker. ESC returns to the dashboard.
+Select `chat`, press Enter. ESC returns to dashboard.
 
-**Paste workaround:** The TUI's single-line input handler processes characters one at
-a time. Pasting a long string triggers repeated character events and can appear to loop.
-**Workaround:** use `mlx chat` (CLI REPL) when you need to paste content. The CLI REPL
-uses readline which handles paste correctly.
+**Paste workaround**: TUI single-line input processes characters one-at-a-time via curses `getch()`. Pasting loops. Use `mlx chat` (CLI REPL) for paste-heavy sessions.
 
 ---
 
-## 10. Develop Toolkit
+## 15. Proxy and Remote Access
 
-The develop toolkit gives a running model access to its own codebase. The model can
-read, analyze, and (on a safety branch) patch itself.
+### Proxy (local Claude Code integration)
 
 ```bash
-mlx develop chat           # interactive session with full toolkit
-mlx develop status         # show branch, dirty state, tasks
-mlx develop toolkit        # list available tools
-mlx develop reset          # return to original branch (preserve safety branch)
+mlx proxy llama --port 8888        # start proxy: Claude API → OpenAI on :8081
+mlx proxy stop
+mlx proxy status
+mlx code                           # wire Claude Code + start proxy (full pipeline)
+mlx code --dry                     # show what it would configure
 ```
 
-`mlx develop chat` refuses to start on a dirty working tree. Stage or stash first,
-or pass `--accept-dirty` to override.
-
-### Available develop tools
-
-| Tool | Purpose |
-|------|---------|
-| `explore` | Project structure, file counts, git log |
-| `explain` | Read code with surrounding context |
-| `suggest` | Read + blame summary for improvement ideas |
-| `debug` | Grep-based evidence collection |
-| `commit` | Safe commit on `mlx-develop/*` branch |
-| `tasks` | Persistent task list (CRUD) |
-| `discourse` | Query any running local model, persona injection |
-| `converse` | Structured multi-turn dialogue between two models/personas |
-| `shannon` | Information-theoretic code analysis (signal/noise, entropy, MDL) |
-| `minds` | Load/search brilliant minds personas |
-| `mind` | Read/write persistent memory database |
-| `context_sync` | Diff/patch/append context files against live codebase |
-
-### context_sync
+Full pipeline:
 
 ```bash
-mlx develop chat
-> use context_sync to check if docs/mlxs.md is stale
-> use context_sync with mode=patch on mlxs to apply safe fixes
+mlx serve llama --port 8081
+mlx proxy llama --port 8888
+mlx code
+# Claude Code → :8888 (proxy) → :8081 (llama) — appears as claude-4-sonnet-20250514
+```
+
+The proxy is text-only: strips tool schemas, image blocks, multi-modal content, `<think>` blocks.
+
+### Remote servers
+
+Register and use remote OpenAI-compatible servers (another machine, cloud endpoint).
+
+```bash
+mlx remote add myserver --host 192.168.1.5 --port 8081 --alias remote-llama
+mlx remote list
+mlx chat remote-llama               # chat against the remote server
+```
+
+### Tunnels
+
+```bash
+mlx tunnel llama --cloudflare      # expose :8081 via cloudflared
+mlx tunnel llama --ngrok           # expose via ngrok (requires ngrok installed)
 ```
 
 ---
 
-## 11. Minds Personas
+## 16. Complete Command Reference
 
-85 historical figures available as injectable system messages.
+Organized by category.
 
-```bash
-mlx minds list                         # list all minds
-mlx minds show shannon                 # show shannon's IDENTITY.md
-mlx minds chat shannon                 # chat as Shannon (uses running server)
-mlx minds chat feynman --depth full    # load full corpus (identity + philosophy + papers)
-mlx minds query shannon "what is entropy"   # one-shot query
-mlx minds converse shannon feynman "the nature of information" --rounds 3
-```
+### Serve lifecycle
+| Command | Purpose |
+|---|---|
+| `mlx serve <alias>` | Start server |
+| `mlx start <alias>` | Idempotent ensure-up |
+| `mlx restart <alias>` | Stop + start |
+| `mlx stop <alias\|port\|--all>` | Stop server(s) |
+| `mlx status` | Running servers (banner) |
+| `mlx servers` | Running servers (one-line, no banner) |
+| `mlx server <alias>` | Detail view for one server |
+| `mlx log <alias>` | Tail server log |
+| `mlx tail` | Stream live queries+responses across all servers |
+| `mlx profiles list/show/create` | Named launch configs |
 
-### Depth levels
+### Chat and query
+| Command | Purpose |
+|---|---|
+| `mlx chat <alias>` | Interactive chat REPL |
+| `mlx query <alias> <prompt>` | One-shot query |
+| `mlx wizard` | Guided serve+chat wizard |
+| `mlx execute` | English-named bash launcher + post-response menu |
+| `mlx companion <mind> --chat` | Chat with a persistent mind companion |
 
-| Depth | Files loaded |
-|-------|-------------|
-| `activation` | First 40 lines of IDENTITY.md (fast inject) |
-| `core` (default) | Full IDENTITY.md |
-| `full` | IDENTITY.md + research_philosophy.md + research_papers.md |
+### Health and diagnostics
+| Command | Purpose |
+|---|---|
+| `mlx health` | Unified health report (ghosts/pressure/crashes) |
+| `mlx health log/watch/fix` | Subcommands |
+| `mlx heal` | Auto-diagnose and repair |
+| `mlx shutdowns` | Shutdown event log |
+| `mlx postmortem <port\|alias>` | Full forensic dump for a death |
+| `mlx heartbeat start/stop/tail` | Pre-mortem sampler daemon |
+| `mlx watchdog start/stop/tail` | Self-healing restart daemon |
+| `mlx memory` | Memory bar (system/MLX/wired/free) |
+| `mlx memory health` | Zombie detection |
+| `mlx memory heal` | Stop zombies |
+| `mlx memory inspect` | Top non-MLX processes |
+| `mlx capacity` | Memory capacity analysis |
+| `mlx self` | System self-report |
+| `mlx diagnose` | Deep diagnostic |
 
-### Converse between two minds
+### Context and memory
+| Command | Purpose |
+|---|---|
+| `mlx context list/show/add/default/inject/stack` | Context management |
+| `mlx precontext set/show/clear/build` | Always-on system prefix |
+| `mlx mind list/read/write/append/delete/search/package` | Mind database |
+| `mlx manifest` | North-star system context document |
 
-```bash
-mlx minds converse shannon feynman "Can entropy be negative?" --rounds 2
-mlx minds converse turing hofstadter "Can machines be self-aware?" --rounds 3
-```
+### Pool, discourse, project
+| Command | Purpose |
+|---|---|
+| `mlx pool list/info/activate/park/autosave` | Pool lifecycle |
+| `mlx discourse start/stop` | Discourse session lifecycle |
+| `mlx project create/list/resume/status` | Named project bundles |
+| `mlx sessions list/show` | Conversation session list |
+| `mlx legacy preserve/resume` | Long-term session storage |
+| `mlx cache` | KV cache status and eviction |
 
-Each mind can be directed to a different running model:
+### Signals and training
+| Command | Purpose |
+|---|---|
+| `mlx signals` | Probe --socratic server for 9 signal arrays |
+| `mlx zones` | 5-zone neurotransmitter-analog map |
+| `mlx train-candidates` | Queue high-DA turns |
+| `mlx train apply` | LoRA training run from candidate queue |
+| `mlx train from-cache <sf>` | LoRA training seeded from pool KV |
+| `mlx swarm --pool <name>` | Parallel fan-out queries against oracle pool |
 
-```bash
-mlx minds converse shannon feynman "topic" \
-  --model-a qwen \
-  --model-b llama
-```
+### Self-modification
+| Command | Purpose |
+|---|---|
+| `mlx develop chat` | Interactive develop session |
+| `mlx develop status` | Branch, dirty state, tasks |
+| `mlx develop toolkit` | List available tools |
+| `mlx develop reset` | Return to original branch |
+
+### Minds and personas
+| Command | Purpose |
+|---|---|
+| `mlx minds list/show/chat/query/converse` | Brilliant minds corpus |
+
+### Infrastructure
+| Command | Purpose |
+|---|---|
+| `mlx proxy <alias>` | Start Claude API proxy |
+| `mlx code [--dry]` | Wire Claude Code to local proxy |
+| `mlx remote add/list` | Register remote servers |
+| `mlx tunnel --cloudflare/--ngrok` | Expose server externally |
+| `mlx tools` | List LLM-callable tools |
+| `mlx tool add/edit/run/schema` | Manage individual tools |
+| `mlx models` | List locally cached HuggingFace models |
+| `mlx model get/set/clear` | Manage default model |
+| `mlx optimizations` | List optimization descriptions |
+| `mlx benchmark` | Benchmark harness (v5/v7/profile/adaptive) |
+| `mlx extract` | Extract MTP weights from Qwen checkpoint |
+| `mlx use` / `mlx work` | Contextual next steps based on current state |
+| `mlx paths` | Human-named task wizards |
+| `mlx docs <name>` | Documentation viewer |
 
 ---
 
-## 12. Memory Management
+## 17. Known Issues and Workarounds
 
-```bash
-mlx memory                     # memory bar (system, MLX, wired, free)
-mlx memory health              # detect zombie servers / duplicates
-mlx memory heal                # stop zombie/duplicate servers (prompts)
-mlx memory heal --all          # stop all zombies without prompt
-mlx memory heal --dry          # show what would be stopped
-mlx memory inspect             # top non-MLX processes in "Other" bucket
-mlx memory inspect --top 20   # show more
-```
+### Paste looping in TUI chat
 
----
+TUI single-line input uses `getch()`. Pasting a string fires repeated character events.
 
-## 13. Known Issues and Workarounds
+**Workaround**: use `mlx chat` (CLI REPL) for paste-heavy sessions. `mlx execute` also handles paste via readline.
 
-### Speculative decoding
+### Context bar absent from develop and TUI
 
-MTP is implemented but acceptance rates vary by prompt type. If you see low tok/s:
+`ctx [███░░]` only appears in `mlx chat`. Not in `mlx develop chat` or TUI chat overlay.
 
-```bash
-# Check acceptance rate in logs
-mlx log qwen -f | grep draft
-
-# Try lower confidence threshold
-mlx stop qwen && mlx serve qwen --mtp-conf-threshold 0.4
-
-# Disable and compare baseline
-mlx stop qwen && mlx serve qwen --no-mtp
-```
-
-Classical spec decode (`--spec-decode llama-small`) is more predictable if MTP
-acceptance is poor for your workload.
-
-### No .mind central database
-
-The `.mind/` directory in the repo root exists but is unpopulated. The live database
-is at `~/.mlx/mind/`. Use `mlx mind package` to bundle it into the repo for sharing.
-Until then, all personal memory operations target `~/.mlx/mind/`.
-
-### Paste looping in TUI
-
-Single-line input in the TUI chat overlay processes characters one-at-a-time via
-curses `getch()`. Pasting a multi-character string can appear to loop or skip.
-
-**Workaround:** Use `mlx chat` (CLI REPL) for sessions where you paste content.
-The CLI uses Python `input()` with readline — paste is handled correctly there.
-
-### Context window not shown in some flows
-
-The context bar (`ctx [███░░░]`) only appears in `mlx chat`. It does not appear in
-`mlx develop chat` or in the TUI overlay. Check context usage manually:
-
-```bash
-# Rough estimate: count tokens in your conversation
-mlx query qwen "how many tokens is this message" --json | jq .usage
-```
+**Workaround**: `mlx context stack` shows the injected stack and total token count.
 
 ### openai_specs() excludes contrib/user tools
 
-The `openai_specs()` function in `fn_tools/__init__.py` returns specs for built-in
-tools only (`ls`, `find`, `grep`, `read`, `write`). Contrib tools (like `chat`) are
-loaded into `all_tools()` and dispatched correctly by `call_tool()`, but are not
-surfaced in the OpenAI spec list that the server's tool-calling endpoint reads.
+`fn_tools/__init__.py → openai_specs()` returns built-in tools only (ls/find/grep/read/write). Contrib tools (e.g., `chat`) are dispatched correctly by `call_tool()` but not surfaced in the spec list the server's tool-calling endpoint reads.
 
-**Workaround (manual):** If you need the model to call a contrib tool, add its spec
-explicitly to the server's tool list in your request, or file a patch to `openai_specs()`
-to return `[t.openai_spec() for t in all_tools()]` instead.
+**Workaround**: add the contrib tool's spec explicitly to your request body, or patch `openai_specs()` to return `[t.openai_spec() for t in all_tools()]`.
 
-### Minds corpus path is hardcoded
+### Minds corpus path is hardcoded fallback
 
-The brilliant minds corpus is resolved in order:
-1. `$MLX_MINDS_ROOT` env var
-2. `<repo>/minds/`
-3. `~/benchmarks/Work/brilliant_minds`
+Resolution order: `$MLX_MINDS_ROOT` → `<repo>/minds/` → `~/benchmarks/Work/brilliant_minds`. Fails silently if none exist.
 
-If none exist, minds commands fail silently. Set the env var if your corpus is elsewhere:
+**Workaround**: `export MLX_MINDS_ROOT=/path/to/brilliant_minds`
 
-```bash
-export MLX_MINDS_ROOT=/path/to/brilliant_minds
-```
+### TUI sidebar missing per-command flags
 
-### TUI sidebar missing some parameters
+No way to set `--max-tokens`, `--context`, `--spec-decode` from the TUI sidebar.
 
-The TUI sidebar lists commands but does not expose per-command flags. There is no way
-to set `--max-tokens`, `--context`, or `--mtp-chain` from the TUI sidebar.
+**Workaround**: use CLI for flag-heavy invocations. TUI is for monitoring.
 
-**Workaround:** Use CLI commands for flag-heavy invocations. Use the TUI for monitoring
-and quick access to running servers.
+### Proxy token estimation is rough
+
+`_estimate_tokens = len(text) // 4` (English average ~4 chars/token). Drifts on code or non-English text. Not load-bearing enough to fix immediately.
+
+### Session autosave Watch mode not implemented
+
+`cli.py:2447 — Mode B (WATCH session-autosave): TODO.` The watch variant of autosave is not yet implemented. Use `mlx pool autosave start` for the background daemon variant.
+
+### MTP endpoints return 503 on Llama server
+
+`/v1/mtp/chat/completions` returns 503 because no MTP bank is loaded for Llama. This is correct, not a bug.
 
 ---
 
-## 14. Twenty Examples
-
-### Example 1 — Serve Qwen, chat immediately
-
-```bash
-mlx serve qwen && mlx chat qwen
-```
-
-### Example 2 — Serve on a pinned port and verify
-
-```bash
-mlx serve qwen --port 8001
-mlx status
-# → qwen  :8001  pid 12345  47.2s uptime
-```
-
-### Example 3 — Chat with the manifest context loaded
-
-```bash
-mlx chat qwen --context manifest
-```
-
-### Example 4 — Chat with two contexts composed
-
-```bash
-mlx chat llama --context llama-local,llama-develop
-```
-
-### Example 5 — One-shot query, JSON output
-
-```bash
-mlx query qwen "What is the capital of France?" --json
-```
-
-### Example 6 — One-shot query with a system message
-
-```bash
-mlx query qwen "Refactor this function" \
-  --system "You are a Python expert. Reply with code only." \
-  --max-tokens 512
-```
-
-### Example 7 — Disable MTP, compare baseline throughput
-
-```bash
-mlx serve qwen --no-mtp --port 8085
-mlx query qwen "Write a haiku about entropy." --json | jq .usage
-```
-
-### Example 8 — Classical speculative decoding with Llama
-
-```bash
-mlx serve llama --spec-decode llama-small
-mlx chat llama
-```
-
-### Example 9 — Run the TUI dashboard
-
-```bash
-mlx tui --refresh 2
-```
-
-### Example 10 — Chat with filesystem tools enabled
-
-```bash
-mlx chat qwen --tools
-# Then ask: "Read src/mlxs/cli.py lines 1-50 and summarize the imports."
-```
-
-### Example 11 — Use the chat tool to route a sub-query
-
-```bash
-mlx chat qwen --tools
-# Prompt: "Use the chat tool to ask the model what 2+2 equals."
-```
-
-### Example 12 — Shannon persona chat
-
-```bash
-mlx minds chat shannon --depth core
-# Prompt: "Analyze the information density of this codebase."
-```
-
-### Example 13 — Two-mind conversation (Shannon vs. Feynman)
-
-```bash
-mlx minds converse shannon feynman \
-  "Is information physical or mathematical?" --rounds 2
-```
-
-### Example 14 — Self-development session
-
-```bash
-mlx develop chat
-# Prompt: "Use explore to show the project structure, then use shannon to
-#          analyze fn_tools/__init__.py for signal-to-noise ratio."
-```
-
-### Example 15 — Save a note to the mind database
-
-```bash
-mlx mind write \
-  --namespace notes \
-  --name "mtp-tuning-2024-04-22" \
-  --content "Lowering conf-threshold to 0.4 on code prompts improved tok/s by ~18%."
-```
-
-### Example 16 — Search the mind database
-
-```bash
-mlx mind search --query "speculative decoding acceptance"
-```
-
-### Example 17 — Add a context block
-
-```bash
-mlx context add my-identity
-# Opens $EDITOR with a markdown template — write your system message, save, done.
-mlx context default my-identity   # use it automatically from now on
-```
-
-### Example 18 — Check if docs are stale (context_sync)
-
-```bash
-mlx develop chat
-# Prompt: "Use context_sync with target=mlxs and mode=diff to check staleness."
-```
-
-### Example 19 — Memory health check and heal
-
-```bash
-mlx memory health
-# → zombie: pid 8823  qwen  :8080  (process dead, port still listed)
-mlx memory heal
-```
-
-### Example 20 — Full local pipeline: serve → proxy → Claude Code
-
-```bash
-# Serve Llama as the backend
-mlx serve llama --port 8082
-
-# Start proxy (translates Claude Messages API → OpenAI)
-mlx proxy llama --port 8888
-
-# Point Claude Code at the proxy
-mlx code --dry    # show what it would configure
-mlx code          # actually wire it and launch Claude Code
-```
-
-Claude Code sends requests to `localhost:8888` as if it were Anthropic's API; the
-proxy translates and forwards to Llama at `localhost:8082`.
-
----
-
-## Appendix: Key Paths
+## 18. Key Paths
 
 | Resource | Path |
-|----------|------|
+|---|---|
 | User contexts | `~/.mlx/mind/contexts/` |
-| Bundled contexts | `src/mlxs/contexts/` |
-| Contrib tools | `src/mlxs/fn_tools/contrib/` |
+| Context stack | `~/.mlx/mind/contexts/.stack` |
+| Bundled contexts | `mlxs/contexts/` |
+| Contrib tools | `mlxs/fn_tools/contrib/` |
 | User tools | `~/.mlx/mind/tools/` |
 | Server logs | `~/.mlx/logs/serve-<alias>.log` |
-| Dev session state | `<repo>/.mlx/develop/` |
+| Shutdown log | `~/.mlx/logs/shutdown.jsonl` |
+| Heartbeat log | `~/.mlx/logs/heartbeat.jsonl` |
+| Watchdog log | `~/.mlx/logs/watchdog.jsonl` |
+| Health log | `~/.mlx/logs/health.jsonl` |
+| Pool registry | `~/.mlx/pools/<name>.json` |
+| Pool safetensors | `/Volumes/X10 Pro/mlx/pools/<name>.safetensors` |
+| Session JSON | `/Volumes/X10 Pro/mlx/sessions/<name>.json` |
+| Project registry | `~/.mlx/projects/<name>/` |
 | Mind database | `~/.mlx/mind/` |
+| Default model marker | `~/.mlx/default_model` |
 | Default context marker | `~/.mlx/mind/contexts/.default` |
+| LoRA candidates queue | `~/.mlx/candidates.jsonl` |
+| Watchdog pidfile | `~/.mlx/watchdog.pid` |
+| Heartbeat pidfile | `~/.mlx/heartbeat.pid` |
 | Brilliant minds corpus | `$MLX_MINDS_ROOT` or `~/benchmarks/Work/brilliant_minds` |
+| Phase-lock experiment | `scripts/phase_lock_probe.py` + `docs/phase_lock.md` |
+| Hofstadter baseline | `~/.mlx/hofstadter/baseline_2026-04-24_*.json` |
 
 ## Appendix: Model Aliases
 
-| Alias | Model | Use Case |
-|-------|-------|---------|
-| `qwen` | Qwen3.5-27B 4-bit | Coding, MTP (recommended) |
-| `huihui` | Qwen3.5-27B abliterated | Coding, no refusals |
-| `llama` | Llama-3.3-70B 4-bit | Longer context, classical spec decode |
-| `qwen-draft` | Qwen3.5-0.8B 4-bit | Draft model for Qwen MTP |
-| `llama-small` | Llama-3.2-3B 4-bit | Draft model for Llama |
+| Alias | Model | Use case |
+|---|---|---|
+| `llama` | Llama-3.3-70B-Instruct 4-bit | **Active target**. Port 8081. |
+| `llama-small` | Llama-3.2-3B-Instruct 4-bit | Draft for `--spec-decode llama-small` |
+| `llama-tiny` | Llama-3.2-1B-Instruct 4-bit | Smaller draft |
+| `qwen` | Qwen3.5-27B 4-bit | Dormant (MTP path) |
+| `huihui` | Qwen3.5-27B abliterated | Dormant (no refusals) |
+| `qwen-draft` | Qwen3.5-0.8B 4-bit | Draft for Qwen MTP |
+| `qwen-tiny` | Qwen3-0.6B 4-bit | Tiny draft |

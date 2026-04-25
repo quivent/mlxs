@@ -4,8 +4,9 @@
 
 ---
 
-**Server** — One stateless `mlx serve --socratic` process (shape-b on :8082).
-The compute substrate. Knows nothing about pools, projects, or sessions.
+**Server** — One stateless `mlx serve` process (e.g. Llama-3.3-70B on :8081).
+The compute substrate. Pass `--socratic` to emit per-request `internals.*_stats`
+(opt-in, not default). Knows nothing about pools, projects, or sessions.
 
 **LRU prompt cache** — Server-internal: trie of (model, token-prefix) → KV.
 Prefix-shared across requests. Holds `--prompt-cache-limit` entries (64 here).

@@ -151,10 +151,10 @@ def _patched_load(path_or_hf_repo, *a, **kw):
                 f"MTP bank ready: {green(f'K={K}')} chain={MTP.mtp_chain} "
                 f"conf={MTP.mtp_conf_threshold} per_pos={MTP.mtp_per_pos}"
             )
+        except FileNotFoundError as e:
+            _warn(f"MTP weights not found — running without MTP ({e})")
         except Exception as e:
-            import traceback
-            traceback.print_exc()
-            _err(f"MTP bank FAILED: {e}")
+            _err(f"MTP bank FAILED ({type(e).__name__}): {e}")
 
     try:
         import mlx.core as _mx
@@ -286,6 +286,180 @@ def _mtp_do_POST(self):
 
 mlx_server.APIHandler._mtp_handle_chat = _mtp_handle_chat
 mlx_server.APIHandler.do_POST = _mtp_do_POST
+
+
+# ---------------------------------------------------------------------------
+# Tail tap — write a JSONL record per chat-completion request to
+#   ~/.mlx/logs/tail-{port}.jsonl
+# Disable with MLX_TAIL=0. Read with `mlx tail`.
+# ---------------------------------------------------------------------------
+import io as _io
+import threading as _threading
+
+_TAIL_ENABLED = os.environ.get("MLX_TAIL", "1") != "0"
+_TAIL_DIR = Path(os.path.expanduser("~/.mlx/logs"))
+_TAIL_LOCK = _threading.Lock()
+_TAIL_PATHS = ("/v1/chat/completions", "/v1/mtp/chat/completions",
+               "/chat/completions")
+
+
+def _tail_resolve_port() -> int:
+    """Read --port from sys.argv (mlx-lm uses 8080 default)."""
+    av = sys.argv
+    for i, tok in enumerate(av):
+        if tok == "--port" and i + 1 < len(av):
+            try:
+                return int(av[i + 1])
+            except ValueError:
+                pass
+        if tok.startswith("--port="):
+            try:
+                return int(tok.split("=", 1)[1])
+            except ValueError:
+                pass
+    return 8080
+
+
+_TAIL_PORT = _tail_resolve_port()
+_TAIL_FILE = _TAIL_DIR / f"tail-{_TAIL_PORT}.jsonl"
+
+
+class _TeeBytes:
+    """File-like wrapper writing through to `real` while mirroring to `cap`."""
+    def __init__(self, real, cap):
+        self._real = real
+        self._cap = cap
+    def write(self, data):
+        try:
+            self._cap.write(data)
+        except Exception:
+            pass
+        return self._real.write(data)
+    def flush(self):
+        return self._real.flush()
+    def close(self):
+        return self._real.close()
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _tail_extract_response(raw: bytes) -> tuple[str, str, dict]:
+    """Return (text, finish_reason, usage) from a captured response stream."""
+    sep = raw.find(b"\r\n\r\n")
+    body = raw[sep + 4:] if sep >= 0 else raw
+    text = ""
+    finish = ""
+    usage: dict = {}
+    if body.lstrip().startswith(b"data:"):
+        for chunk in body.split(b"\n\n"):
+            chunk = chunk.strip()
+            if not chunk.startswith(b"data:"):
+                continue
+            payload = chunk[5:].strip()
+            if payload == b"[DONE]":
+                continue
+            try:
+                ev = json.loads(payload)
+            except Exception:
+                continue
+            for ch in ev.get("choices", []) or []:
+                delta = ch.get("delta") or {}
+                text += delta.get("content") or ""
+                if ch.get("finish_reason"):
+                    finish = ch["finish_reason"]
+            if ev.get("usage"):
+                usage = ev["usage"]
+    else:
+        try:
+            resp = json.loads(body.decode("utf-8", errors="replace"))
+            for ch in resp.get("choices", []) or []:
+                msg = ch.get("message") or {}
+                text += msg.get("content") or ""
+                if ch.get("finish_reason"):
+                    finish = ch["finish_reason"]
+            usage = resp.get("usage") or {}
+        except Exception:
+            pass
+    return text, finish, usage
+
+
+def _tail_write(rec: dict) -> None:
+    line = json.dumps(rec, ensure_ascii=False, default=str) + "\n"
+    try:
+        _TAIL_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with _TAIL_LOCK:
+            with _TAIL_FILE.open("a", encoding="utf-8") as f:
+                f.write(line)
+    except OSError:
+        pass
+
+
+def _tail_do_POST(self):
+    if not _TAIL_ENABLED or self.path not in _TAIL_PATHS:
+        return _mtp_do_POST(self)
+
+    try:
+        clen = int(self.headers.get("Content-Length", "0"))
+    except ValueError:
+        clen = 0
+    raw_req = self.rfile.read(clen) if clen > 0 else b""
+    self.rfile = _io.BufferedReader(_io.BytesIO(raw_req))
+
+    cap = _io.BytesIO()
+    real_wfile = self.wfile
+    self.wfile = _TeeBytes(real_wfile, cap)
+
+    t0 = time.time()
+    try:
+        rc = _mtp_do_POST(self)
+    finally:
+        self.wfile = real_wfile
+        ms = int((time.time() - t0) * 1000)
+        try:
+            req = json.loads(raw_req.decode("utf-8", errors="replace")) if raw_req else {}
+        except Exception:
+            req = {}
+        text, finish, usage = _tail_extract_response(cap.getvalue())
+        _tail_write({
+            "ts": time.time(),
+            "port": _TAIL_PORT,
+            "path": self.path,
+            "model": req.get("model", ""),
+            "messages": req.get("messages") or [],
+            "tools": bool(req.get("tools")),
+            "stream": bool(req.get("stream")),
+            "response": text,
+            "finish_reason": finish,
+            "usage": usage,
+            "ms": ms,
+        })
+    return rc
+
+
+if _TAIL_ENABLED:
+    mlx_server.APIHandler.do_POST = _tail_do_POST
+    _log(f"tail tap → {dim(str(_TAIL_FILE))}")
+
+
+# ---------------------------------------------------------------------------
+# Shutdown-reason tracking — record why a server died (signal / crash / exit)
+# to ~/.mlx/logs/shutdown.jsonl. Viewed by `mlx shutdowns` and the menubar.
+# Armed only in HTTP-server mode (see main()), not REPL.
+# ---------------------------------------------------------------------------
+from mlxs.shutdown_log import (  # noqa: E402
+    install_hooks as _install_shutdown_hooks,
+    record_start as _record_shutdown_start,
+)
+
+
+def _resolve_model_argv() -> str:
+    av = sys.argv
+    for i, tok in enumerate(av):
+        if tok == "--model" and i + 1 < len(av):
+            return av[i + 1]
+        if tok.startswith("--model="):
+            return tok.split("=", 1)[1]
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -431,6 +605,16 @@ def main():
         sys.argv.remove("--repl")
         run_repl()
     else:
+        model = _resolve_model_argv()
+        pid = os.getpid()
+        alias = os.environ.get("_MLX_SERVE_ALIAS", "")
+        log_path = os.environ.get("_MLX_SERVE_LOG_PATH", "")
+        profile = os.environ.get("_MLX_SERVE_PROFILE", "")
+        _record_shutdown_start(
+            _TAIL_PORT, pid, model,
+            alias=alias, log_path=log_path, profile=profile,
+        )
+        _install_shutdown_hooks(_TAIL_PORT, pid, model, alias=alias)
         mlx_server.main()
 
 

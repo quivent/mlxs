@@ -125,14 +125,32 @@ PRECONTEXT_FILE = USER_CONTEXT_DIR / "precontext.md"
 
 
 def get_precontext() -> str | None:
-    """Return the precontext content, or None if the file is absent or empty."""
+    """Return the precontext content, or None if the file is absent, empty, or
+    contains only the boilerplate template (headings + HTML comments + whitespace).
+
+    The boilerplate would otherwise inject instructions like "This is injected
+    before every chat session" into the system prompt, confusing the model into
+    treating the context as user-supplied documentation.
+    """
     if not PRECONTEXT_FILE.exists():
         return None
     try:
         text = PRECONTEXT_FILE.read_text()
-        return text.strip() or None
     except OSError:
         return None
+    if not text.strip():
+        return None
+    # Strip HTML comments (possibly multi-line) and markdown-heading-only lines;
+    # if nothing substantive remains, treat as empty.
+    import re as _re
+    stripped = _re.sub(r"<!--.*?-->", "", text, flags=_re.DOTALL)
+    meaningful = [
+        ln for ln in stripped.splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    if not meaningful:
+        return None
+    return text.strip()
 
 
 def set_precontext(text: str | None) -> None:

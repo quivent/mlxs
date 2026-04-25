@@ -2,6 +2,13 @@
 
 *Examined 2026-04-22 by Claude Shannon (identity restoration)*
 
+> **STATUS — HISTORICAL.** This document analyses the Qwen3.5-27B + MTP era
+> of the system. As of 2026-04-24 the active target is Llama-3.3-70B and the
+> MTP path is dormant scaffolding (see `LLAMA.md`). The structural analysis
+> below — speculative protocol, kernel optimization stack, proxy adapter —
+> remains accurate as a record of the Qwen-era design. The *target model* and
+> *active code paths* are not current. Read as archive, not as guide.
+
 ---
 
 ## What This System Is

@@ -28,7 +28,7 @@ from ._shared import (
 
 def _probe_commands() -> dict[str, str]:
     """Parse _COMMANDS dict from cli.py. Returns {command: handler_hint}."""
-    cli = PROJECT_ROOT / "src" / "mlxs" / "cli.py"
+    cli = PROJECT_ROOT / "mlxs" / "cli.py"
     if not cli.exists():
         return {}
     text = cli.read_text(encoding="utf-8", errors="replace")
@@ -52,7 +52,7 @@ def _probe_commands() -> dict[str, str]:
 def _probe_develop_tools() -> list[dict[str, str]]:
     """Parse _DEVELOP_TOOLS from fn_tools/develop/__init__.py.
     Returns list of {name, description}."""
-    init = PROJECT_ROOT / "src" / "mlxs" / "fn_tools" / "develop" / "__init__.py"
+    init = PROJECT_ROOT / "mlxs" / "fn_tools" / "develop" / "__init__.py"
     if not init.exists():
         return []
     text = init.read_text(encoding="utf-8", errors="replace")
@@ -73,7 +73,7 @@ def _probe_develop_tools() -> list[dict[str, str]]:
 
 def _probe_source_files() -> list[dict[str, Any]]:
     """Walk src/mlxs/ for .py files. Returns [{path, bytes}]."""
-    pkg = PROJECT_ROOT / "src" / "mlxs"
+    pkg = PROJECT_ROOT / "mlxs"
     if not pkg.exists():
         return []
     files = []
@@ -90,7 +90,7 @@ def _probe_source_files() -> list[dict[str, Any]]:
 
 def _probe_contexts() -> list[str]:
     """List available context names from bundled + user dirs."""
-    bundled = PROJECT_ROOT / "src" / "mlxs" / "contexts"
+    bundled = PROJECT_ROOT / "mlxs" / "contexts"
     user = Path.home() / ".mlx" / "context"
     names: list[str] = []
     seen: set[str] = set()
@@ -109,17 +109,32 @@ def _probe_contexts() -> list[str]:
 def _resolve_target(target: str) -> Path | None:
     """Resolve a target name to a file path.
 
-    Checks in order: docs/, contexts/, user context dir, absolute path.
+    Checks in order: special aliases, docs/, contexts/, user context dir,
+    project root, relative path from project root, absolute path.
     """
     if Path(target).is_absolute():
         p = Path(target)
         return p if p.exists() else None
 
+    # Special alias: 'mlxs' = the live agent guide LLAMA.md.
+    aliases = {
+        "mlxs":   PROJECT_ROOT / "mlxs" / "LLAMA.md",
+        "llama":  PROJECT_ROOT / "mlxs" / "LLAMA.md",
+        "agent":  PROJECT_ROOT / "mlxs" / "LLAMA.md",
+        "manual": PROJECT_ROOT / "mlxs" / "MANUAL_USAGE.md",
+        "shannon-doc": PROJECT_ROOT / "mlxs" / "SHANNON.md",
+    }
+    if target in aliases and aliases[target].exists():
+        return aliases[target]
+
     candidates = [
-        PROJECT_ROOT / "src" / "mlxs" / "docs" / f"{target}.md",
-        PROJECT_ROOT / "src" / "mlxs" / "docs" / target,
-        PROJECT_ROOT / "src" / "mlxs" / "contexts" / f"{target}.md",
-        Path.home() / ".mlx" / "context" / f"{target}.md",
+        PROJECT_ROOT / "mlxs" / "docs" / f"{target}.md",
+        PROJECT_ROOT / "mlxs" / "docs" / target,
+        PROJECT_ROOT / "mlxs" / "contexts" / f"{target}.md",
+        Path.home() / ".mlx" / "mind" / "contexts" / f"{target}.md",
+        PROJECT_ROOT / "mlxs" / f"{target}.md",  # top-level repo docs (LLAMA, SHANNON, MANUAL_USAGE)
+        PROJECT_ROOT / "mlxs" / target,
+        PROJECT_ROOT / target,
     ]
     for c in candidates:
         if c.exists():

@@ -34,64 +34,18 @@ from pathlib import Path
 from urllib import request as _urllib_req
 
 # ── layout ─────────────────────────────────────────────────────────────────────
+# SIDEBAR_W now lives in mlxs.tui.sidebar and is re-imported below.
+# Focus constants live in mlxs.tui.core now. Re-imported here so existing
+# call-sites inside this module resolve unchanged.
+from mlxs.tui.core import (  # noqa: E402
+    FOCUS_SIDEBAR, FOCUS_CONTEXTS, FOCUS_DOCS,
+)
 
-SIDEBAR_W      = 16
-FOCUS_SIDEBAR  = 0
-FOCUS_CONTEXTS = 1
-FOCUS_DOCS     = 2
-
-# ── sidebar items ─────────────────────────────────────────────────────────────
-# (label, argv|None, mode|None)
-#   mode: "chat" | "capture" | "serve" | None(=header)
-
-_SIDEBAR: list[tuple[str, list[str] | None, str | None]] = [
-    ("── Run ──",     None,                    None),
-    ("chat",          ["chat"],                "chat"),
-    ("develop",       ["develop", "chat"],     "chat"),
-    ("serve",         ["serve"],               "serve"),
-    ("generate",      ["generate"],            "capture"),
-    ("── Manage ──",  None,                    None),
-    ("status",        ["status"],              "capture"),
-    ("stop",          ["stop"],                "capture"),
-    ("server",        ["server"],              "capture"),
-    ("log",           ["log"],                 "capture"),
-    ("models",        ["models"],              "capture"),
-    ("model",         ["model"],               "capture"),
-    ("context",       ["context", "list"],     "capture"),
-    ("memory",        ["memory"],              "capture"),
-    ("remote",        ["remote"],              "capture"),
-    ("tunnel",        ["tunnel"],              "capture"),
-    ("── Develop ──", None,                    None),
-    ("benchmark",     ["benchmark"],           "capture"),
-    ("tools",         ["tools"],               "capture"),
-    ("tool",          ["tool"],                "capture"),
-    ("minds",         ["minds", "list"],       "capture"),
-    ("manifest",      ["manifest"],            "capture"),
-    ("optimizations", ["optimizations"],       "capture"),
-    ("docs",          ["docs"],                "capture"),
-    ("── Browse ──",  None,                    None),
-    ("use",           ["use"],                 "capture"),
-    ("paths",         ["paths", "--help"],     "capture"),
-    ("browse docs",   None,                    "docs-mode"),
-]
-
-_SELECTABLES: list[int] = [i for i, (_, a, _m) in enumerate(_SIDEBAR) if a is not None]
-
-
-def _sidebar_move(sel_idx: int, delta: int) -> int:
-    try:
-        pos = _SELECTABLES.index(sel_idx)
-    except ValueError:
-        pos = 0
-    return _SELECTABLES[max(0, min(len(_SELECTABLES) - 1, pos + delta))]
-
-
-def _sidebar_scroll_for(sel_idx: int, scroll: int, vis_rows: int) -> int:
-    if sel_idx < scroll:
-        return sel_idx
-    if sel_idx - scroll >= vis_rows:
-        return sel_idx - vis_rows + 1
-    return scroll
+# Sidebar lives in mlxs.tui.sidebar now.
+from mlxs.tui.sidebar import (  # noqa: E402, F401
+    _SIDEBAR, _SELECTABLES, SIDEBAR_W,
+    _sidebar_move, _sidebar_scroll_for,
+)
 
 
 # ── mlx binary ────────────────────────────────────────────────────────────────
@@ -119,6 +73,12 @@ class TuiConfig:
         self.check_view: int = 0              # index into cross-check details
         # Scope for stack edits: None = global .stack file, else a project name.
         self.project: str | None = None
+        # Inline capture buffer for sidebar-run commands (Enter on a
+        # "capture" item). Session-only, not persisted. When set, the
+        # right pane of the contexts panel shows this instead of the
+        # composed-stack / cross-check view.
+        #   {"title": str, "text": str, "scroll": int}
+        self.capture_buffer: dict | None = None
         self._load()
 
     @property
@@ -220,16 +180,7 @@ def _read_context_content(name: str) -> list[str]:
     return [f"(context '{name}' not found)"]
 
 
-def _wrap_lines(lines: list[str], width: int) -> list[str]:
-    out: list[str] = []
-    for line in lines:
-        if not line.strip():
-            out.append("")
-        elif len(line) <= width:
-            out.append(line)
-        else:
-            out.extend(textwrap.wrap(line, width) or [""])
-    return out
+from mlxs.tui.core import _wrap_lines  # noqa: E402, F401
 
 
 def _build_system_prompt(names: list[str]) -> str:
@@ -528,34 +479,22 @@ def _draw_docs(win, focused: bool, doc_sel: int, doc_scroll: int,
     # ── right column: rendered content of selected doc ──────────────────────
     sel_name, sel_path = docs[doc_sel]
     try:
-        body = sel_path.read_text().splitlines()
+        body_text = sel_path.read_text()
     except OSError as e:
-        body = [f"(could not read: {e})"]
+        body_text = f"(could not read: {e})"
 
     title = f" {sel_name}.md "
     _safe_addstr(win, body_start, prev_x, title[:prev_w], _cp(_C_CYAN) | curses.A_BOLD)
 
-    wrapped = _wrap_lines(body, prev_w)
+    # Glow-rendered segments (with fallback to the old line-prefix heuristic
+    # when glow is missing). Caching inside _render_markdown avoids re-shelling
+    # on every redraw.
+    wrapped = _render_markdown(body_text, prev_w)
     r = body_start + 1
-    for line in wrapped[prev_scroll:]:
+    for segments in wrapped[prev_scroll:]:
         if r >= max_y - 1:
             break
-        stripped = line.lstrip()
-        if stripped.startswith("# "):
-            attr = _cp(_C_CYAN) | curses.A_BOLD
-        elif stripped.startswith("## "):
-            attr = _cp(_C_YELLOW) | curses.A_BOLD
-        elif stripped.startswith("### "):
-            attr = _cp(_C_DIM) | curses.A_BOLD
-        elif stripped.startswith(("- ", "* ", "> ")):
-            attr = _cp(_C_DIM)
-        elif stripped.startswith("```"):
-            attr = _cp(_C_GREEN)
-        elif stripped.startswith("|"):
-            attr = _cp(_C_DIM)
-        else:
-            attr = 0
-        _safe_addstr(win, r, prev_x, line[:prev_w], attr)
+        _draw_md_segments(win, r, prev_x, prev_w, segments)
         r += 1
 
     total = len(wrapped)
@@ -575,32 +514,24 @@ _SERVER_RE = re.compile(
 
 
 def _gather_servers() -> list[dict]:
+    """Live serves for the TUI. Delegates to cli._find_servers with
+    listener verification so mid-startup / mid-stop / no-port transients
+    are dropped — this is the reason the SERVERS panel used to flash a
+    red "?" row with 0 GB on every refresh tick."""
     try:
-        lines = subprocess.run(
-            ["ps", "-eo", "pid,args"], capture_output=True, text=True,
-        ).stdout.splitlines()[1:]
+        from mlxs.cli import _find_servers
+        rows = _find_servers(verify_listening=True)
     except Exception:
         return []
     out: list[dict] = []
-    for line in lines:
-        parts = line.strip().split(None, 1)
-        if len(parts) != 2:
+    for s in rows:
+        if s.get("kind") == "proxy":
             continue
-        pid_s, args = parts
-        if not _SERVER_RE.search(args) or "grep" in args:
-            continue
-        if re.search(r"\bproxy\b", args):
-            continue
-        port_m  = re.search(r"--port[= ](\d+)", args)
-        model_m = re.search(r"--model[= ](\S+)", args) or re.search(r"\s-m\s+(\S+)", args)
-        try:
-            out.append({
-                "pid":   int(pid_s),
-                "port":  port_m.group(1) if port_m else "?",
-                "model": model_m.group(1) if model_m else "?",
-            })
-        except ValueError:
-            continue
+        out.append({
+            "pid": int(s.get("pid") or 0),
+            "port": str(s.get("port", "?")),
+            "model": s.get("model", "?"),
+        })
     return out
 
 
@@ -627,14 +558,29 @@ def _mem_gb() -> tuple[float, float]:
     except Exception:
         pass
     try:
+        page_size = int(subprocess.check_output(["sysctl", "-n", "hw.pagesize"], text=True).strip())
+    except Exception:
+        # 16 KB on Apple Silicon (4 KB on x86). The old code hard-coded 4096
+        # which made the free number report 1/4 of reality on M-series —
+        # that's why the SYSTEM bar sat at ~96%.
+        page_size = 16384
+    try:
         out = subprocess.check_output(["vm_stat"], text=True)
-        f = s = 0
+        pages: dict[str, int] = {}
         for line in out.splitlines():
-            if "Pages free" in line:
-                f = int(line.split(":")[1].strip().rstrip("."))
-            elif "Pages speculative" in line:
-                s = int(line.split(":")[1].strip().rstrip("."))
-        free = (f + s) * 4096 / 1024**3
+            m = re.match(r"([^:]+):\s+(\d+)", line.strip())
+            if m:
+                pages[m.group(1).strip()] = int(m.group(2))
+        # Match Activity Monitor's "available" definition: free pages plus
+        # everything macOS can reclaim on demand (inactive = file cache,
+        # speculative = read-ahead, purgeable = app-declared droppable).
+        available_pages = (
+            pages.get("Pages free", 0)
+            + pages.get("Pages speculative", 0)
+            + pages.get("Pages inactive", 0)
+            + pages.get("Pages purgeable", 0)
+        )
+        free = available_pages * page_size / 1024**3
     except Exception:
         pass
     return free, total
@@ -690,401 +636,36 @@ class Snapshot:
 
 # ── colors ─────────────────────────────────────────────────────────────────────
 
-_C_HEADER  = 1
-_C_FOOTER  = 2
-_C_GREEN   = 3
-_C_RED     = 4
-_C_YELLOW  = 5
-_C_DIM     = 6
-_C_CYAN    = 7
-_C_BAR_ON  = 8
-_C_BAR_OFF = 9
-_C_SIDEBAR = 10
-_C_SEL     = 11   # focused selection
-_C_UNFOCUS = 12   # unfocused selection
-_C_HDR_SEC = 13   # sidebar section header
-_C_CHECK   = 14   # [x] checked
+# Primitives (colors, _cp, _safe_addstr, _hline, _bar, _init_colors) live in
+# mlxs.tui.core. Markdown rendering lives in mlxs.tui.markdown. Re-import so
+# call-sites inside this module resolve unchanged during the split.
+from mlxs.tui.core import (  # noqa: E402, F401
+    _C_HEADER, _C_FOOTER, _C_GREEN, _C_RED, _C_YELLOW, _C_DIM, _C_CYAN,
+    _C_BAR_ON, _C_BAR_OFF, _C_SIDEBAR, _C_SEL, _C_UNFOCUS, _C_HDR_SEC, _C_CHECK,
+    _init_colors, _cp, _bar, _safe_addstr, _hline,
+)
+from mlxs.tui.markdown import (  # noqa: E402, F401
+    _render_markdown, _draw_md_segments, _reset_dynamic_pairs,
+)
 
 
-def _init_colors() -> None:
-    curses.start_color()
-    curses.use_default_colors()
-    curses.init_pair(_C_HEADER,  curses.COLOR_WHITE,  curses.COLOR_BLUE)
-    curses.init_pair(_C_FOOTER,  curses.COLOR_WHITE,  curses.COLOR_BLACK)
-    curses.init_pair(_C_GREEN,   curses.COLOR_GREEN,  -1)
-    curses.init_pair(_C_RED,     curses.COLOR_RED,    -1)
-    curses.init_pair(_C_YELLOW,  curses.COLOR_YELLOW, -1)
-    curses.init_pair(_C_DIM,     curses.COLOR_WHITE,  -1)
-    curses.init_pair(_C_CYAN,    curses.COLOR_CYAN,   -1)
-    curses.init_pair(_C_BAR_ON,  curses.COLOR_GREEN,  -1)
-    curses.init_pair(_C_BAR_OFF, curses.COLOR_BLACK,  -1)
-    curses.init_pair(_C_SIDEBAR, curses.COLOR_WHITE,  curses.COLOR_BLACK)
-    curses.init_pair(_C_SEL,     curses.COLOR_BLACK,  curses.COLOR_CYAN)
-    curses.init_pair(_C_UNFOCUS, curses.COLOR_CYAN,   curses.COLOR_BLACK)
-    curses.init_pair(_C_HDR_SEC, curses.COLOR_CYAN,   curses.COLOR_BLACK)
-    curses.init_pair(_C_CHECK,   curses.COLOR_GREEN,  -1)
+# Capture + overlay live in mlxs.tui.capture now.
+from mlxs.tui.capture import (  # noqa: E402, F401
+    _output_overlay, _run_capture, _run_capture_inline, _draw_capture_output,
+)
 
 
-def _cp(idx: int) -> int:
-    return curses.color_pair(idx)
+# Chat + serve live in mlxs.tui.chat / mlxs.tui.serve now.
+from mlxs.tui.chat import (  # noqa: E402, F401
+    _get_line_input, _chat_api, _tui_chat, _draw_ctx_bar,
+)
+from mlxs.tui.serve import _serve_bg  # noqa: E402, F401
 
 
-def _bar(frac: float, width: int) -> tuple[str, str]:
-    fill = max(0, min(width, int(round(frac * width))))
-    return "█" * fill, "░" * (width - fill)
 
 
-def _safe_addstr(win, y: int, x: int, text: str, attr: int = 0) -> None:
-    max_y, max_x = win.getmaxyx()
-    if y < 0 or y >= max_y or x < 0 or x >= max_x:
-        return
-    avail = max_x - x - 1
-    if avail <= 0:
-        return
-    try:
-        win.addstr(y, x, text[:avail], attr)
-    except curses.error:
-        pass
-
-
-def _hline(win, y: int, x0: int, width: int) -> None:
-    max_y, max_x = win.getmaxyx()
-    if y < 0 or y >= max_y:
-        return
-    w = min(width, max_x - x0 - 1)
-    try:
-        win.addstr(y, x0, "─" * max(0, w), _cp(_C_DIM) | curses.A_DIM)
-    except curses.error:
-        pass
-
-
-# ── overlay: scrollable output ────────────────────────────────────────────────
-
-def _output_overlay(win, title: str, lines: list[str]) -> None:
-    """Full-screen scrollable output pane.  q / ESC / Enter to dismiss."""
-    scroll = 0
-    win.nodelay(False)
-    while True:
-        max_y, max_x = win.getmaxyx()
-        vis = max_y - 2
-        win.erase()
-        hdr = f" {title} "
-        try:
-            win.addstr(0, 0, hdr[:max_x - 1].ljust(max_x - 1), _cp(_C_HEADER) | curses.A_BOLD)
-        except curses.error:
-            pass
-        for i, line in enumerate(lines[scroll: scroll + vis]):
-            _safe_addstr(win, i + 1, 0, line, 0)
-        total = len(lines)
-        end   = min(scroll + vis, total)
-        ftr   = f" q/ESC close   ↑↓ PgUp/Dn scroll   {scroll + 1}–{end}/{total} "
-        try:
-            win.addstr(max_y - 1, 0, ftr[:max_x - 1], _cp(_C_FOOTER) | curses.A_BOLD)
-        except curses.error:
-            pass
-        win.refresh()
-        ch = win.getch()
-        if ch in (ord("q"), ord("Q"), 27, ord("\n"), ord("\r")):
-            break
-        elif ch in (curses.KEY_UP, ord("k")):
-            scroll = max(0, scroll - 1)
-        elif ch in (curses.KEY_DOWN, ord("j")):
-            scroll = min(max(0, total - vis), scroll + 1)
-        elif ch == curses.KEY_PPAGE:
-            scroll = max(0, scroll - vis)
-        elif ch == curses.KEY_NPAGE:
-            scroll = min(max(0, total - vis), scroll + vis)
-        elif ch == curses.KEY_RESIZE:
-            curses.resizeterm(*win.getmaxyx())
-    win.nodelay(True)
-    win.erase()
-
-
-def _run_capture(win, argv: list[str], title: str) -> None:
-    """Run command, capture output, show in overlay — never leaves curses."""
-    _safe_addstr(win, win.getmaxyx()[0] // 2, 2, f"running {title}…", _cp(_C_DIM))
-    win.refresh()
-    try:
-        res = subprocess.run(argv, capture_output=True, text=True, timeout=30)
-        out = res.stdout + res.stderr
-    except subprocess.TimeoutExpired:
-        out = f"[timed out after 30 s]\n\nCommand: {' '.join(argv)}"
-    except Exception as e:
-        out = f"[error: {e}]\n\nCommand: {' '.join(argv)}"
-    lines = out.splitlines() or ["(no output)"]
-    _output_overlay(win, title, lines)
-
-
-# ── single-line input ─────────────────────────────────────────────────────────
-
-def _get_line_input(win, y: int, x: int, max_w: int, prompt: str = "") -> str | None:
-    """Collect a line of text at (y, x).  Returns None on ESC or empty cancel."""
-    win.nodelay(False)
-    curses.curs_set(1)
-    buf: list[str] = []
-    px = x + len(prompt)
-
-    while True:
-        display = "".join(buf)
-        _safe_addstr(win, y, x, (prompt + display).ljust(max_w)[:max_w], _cp(_C_SEL))
-        try:
-            win.move(y, min(px + len(display), x + max_w - 1))
-        except curses.error:
-            pass
-        win.refresh()
-        try:
-            ch = win.get_wch()
-        except Exception:
-            ch = -1
-
-        if isinstance(ch, str):
-            if ch in ("\n", "\r"):
-                break
-            elif ch == "\x1b":
-                buf = []
-                break
-            elif ch in ("\x7f", "\b"):
-                if buf:
-                    buf.pop()
-            elif ch >= " ":
-                buf.append(ch)
-        elif isinstance(ch, int):
-            if ch in (curses.KEY_ENTER,):
-                break
-            elif ch in (curses.KEY_BACKSPACE,):
-                if buf:
-                    buf.pop()
-            elif ch == 27:
-                buf = []
-                break
-
-    curses.curs_set(0)
-    win.nodelay(True)
-    return "".join(buf) or None
-
-
-# ── embedded HTTP chat ────────────────────────────────────────────────────────
-
-def _chat_api(port: str, messages: list[dict], max_tokens: int = 1024) -> str:
-    body = json.dumps({"messages": messages, "stream": False,
-                       "max_tokens": max_tokens}).encode()
-    req = _urllib_req.Request(
-        f"http://127.0.0.1:{port}/v1/chat/completions",
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with _urllib_req.urlopen(req, timeout=120) as resp:
-            data = json.loads(resp.read())
-            return data["choices"][0]["message"]["content"]
-    except Exception as e:
-        return f"[error: {e}]"
-
-
-def _tui_chat(win, snap: Snapshot, system: str | None = None) -> None:
-    """Embedded chat pane talking directly to a running server via HTTP."""
-    servers = snap.servers or _gather_servers()
-    if not servers:
-        _output_overlay(win, "chat – no server",
-                        ["No server is running.",
-                         "",
-                         "Select  serve  in the sidebar, enter a model alias,",
-                         "wait for the server to appear in SERVERS, then try chat."])
-        return
-
-    server  = servers[0]
-    port    = server["port"]
-    alias   = _shortname(server.get("model", "?"))
-    msgs:   list[dict] = []
-    if system:
-        msgs.append({"role": "system", "content": system})
-
-    # history is a list of rendered display lines
-    history: list[str] = []
-    if system:
-        history += [f"[context injected — {len(system)} chars]", ""]
-    history += [f"Connected to :{port}  ({alias})   ESC to return", "─" * 40, ""]
-
-    scroll = 0
-    win.nodelay(False)
-
-    while True:
-        max_y, max_x = win.getmaxyx()
-        inp_row = max_y - 2
-        vis_h   = inp_row - 1   # rows for history (row 1 .. inp_row-2)
-
-        win.erase()
-        hdr = f" mlx chat  :{port} ({alias})  ESC=return "
-        try:
-            win.addstr(0, 0, hdr[:max_x - 1].ljust(max_x - 1), _cp(_C_HEADER) | curses.A_BOLD)
-        except curses.error:
-            pass
-
-        # history display — show bottom of history unless user scrolled up
-        disp = history[max(0, len(history) - vis_h - scroll):][:vis_h]
-        for i, line in enumerate(disp):
-            stripped = line.lstrip()
-            if line.startswith("you: "):
-                attr = _cp(_C_CYAN) | curses.A_BOLD
-            elif line.startswith("model: ") or line.startswith("  "):
-                attr = 0
-            elif line.startswith("["):
-                attr = _cp(_C_DIM)
-            elif line.startswith("─"):
-                attr = _cp(_C_DIM) | curses.A_DIM
-            else:
-                attr = 0
-            _safe_addstr(win, i + 1, 0, line[:max_x - 1], attr)
-
-        _hline(win, inp_row - 1, 0, max_x)
-        scroll_hint = f"  ↑{scroll}" if scroll else ""
-        _safe_addstr(win, inp_row - 1, max_x - len(scroll_hint) - 2, scroll_hint, _cp(_C_DIM))
-
-        try:
-            win.addstr(max_y - 1, 0,
-                       " ESC return   PgUp/Dn scroll history "[:max_x - 1],
-                       _cp(_C_FOOTER) | curses.A_BOLD)
-        except curses.error:
-            pass
-
-        # Draw input prompt before collecting input
-        _safe_addstr(win, inp_row, 0, "you: ", _cp(_C_CYAN) | curses.A_BOLD)
-        win.refresh()
-
-        # Non-chat keys first (check for ESC / scroll before entering input)
-        # We do a quick getch in nodelay mode to catch ESC/scroll
-        win.nodelay(True)
-        ch = win.getch()
-        win.nodelay(False)
-
-        if ch == 27:  # ESC
-            break
-        elif ch in (curses.KEY_UP, ord("k")):
-            scroll = min(max(0, len(history) - vis_h), scroll + 1)
-            continue
-        elif ch in (curses.KEY_DOWN, ord("j")):
-            scroll = max(0, scroll - 1)
-            continue
-        elif ch == curses.KEY_PPAGE:
-            scroll = min(max(0, len(history) - vis_h), scroll + vis_h)
-            continue
-        elif ch == curses.KEY_NPAGE:
-            scroll = max(0, scroll - vis_h)
-            continue
-        elif ch == curses.KEY_RESIZE:
-            curses.resizeterm(*win.getmaxyx())
-            continue
-
-        # Collect user input
-        user_input = _get_line_input(win, inp_row, 5, max_x - 6)
-        if user_input is None:
-            break
-        if not user_input.strip():
-            continue
-
-        history.append(f"you: {user_input}")
-        msgs.append({"role": "user", "content": user_input})
-        scroll = 0
-
-        # Show "thinking" indicator
-        win.erase()
-        try:
-            win.addstr(0, 0, hdr[:max_x - 1].ljust(max_x - 1), _cp(_C_HEADER) | curses.A_BOLD)
-        except curses.error:
-            pass
-        for i, line in enumerate(history[-vis_h:]):
-            _safe_addstr(win, i + 1, 0, line[:max_x - 1], 0)
-        _safe_addstr(win, inp_row, 0, "  thinking…", _cp(_C_DIM) | curses.A_DIM)
-        win.refresh()
-
-        response = _chat_api(port, msgs)
-        msgs.append({"role": "assistant", "content": response})
-
-        wrapped = _wrap_lines(["model: " + response], max_x - 2)
-        history.extend(wrapped)
-        history.append("")
-
-    win.nodelay(True)
-    win.erase()
-
-
-# ── serve in background ───────────────────────────────────────────────────────
-
-def _serve_bg(win) -> None:
-    """Prompt for model alias, launch serve in background, stay in TUI."""
-    max_y, max_x = win.getmaxyx()
-    oy = max_y // 2 - 1
-    ox = max(2, max_x // 4)
-    ow = max_x - ox * 2
-
-    win.erase()
-    _safe_addstr(win, oy,     ox, "Start server".center(ow), _cp(_C_HEADER) | curses.A_BOLD)
-    _safe_addstr(win, oy + 1, ox, "─" * ow, _cp(_C_DIM) | curses.A_DIM)
-    _safe_addstr(win, oy + 2, ox, " Leave blank to cancel.", _cp(_C_DIM))
-    win.refresh()
-
-    model = _get_line_input(win, oy + 3, ox, ow - 1, " model alias: ")
-    if not model or not model.strip():
-        return
-
-    try:
-        log_dir = Path.home() / ".mlx" / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / f"serve-{model.strip()}.log"
-        with open(log_path, "a") as lf:
-            subprocess.Popen(
-                _mlx("serve", model.strip()),
-                stdout=lf, stderr=lf,
-                start_new_session=True,
-            )
-        _output_overlay(win, "serve launched",
-                        [f"Server starting: {model.strip()}",
-                         f"Log: {log_path}",
-                         "",
-                         "It will appear in SERVERS once it's up.",
-                         "Press r to refresh now."])
-    except Exception as e:
-        _output_overlay(win, "serve error", [str(e)])
-
-
-# ── drawing: sidebar ──────────────────────────────────────────────────────────
-
-def _draw_sidebar(win, focused: bool, sel_idx: int, scroll: int) -> None:
-    max_y, _ = win.getmaxyx()
-
-    hdr_attr = (_cp(_C_SEL) | curses.A_BOLD) if focused else (_cp(_C_SIDEBAR) | curses.A_BOLD)
-    _safe_addstr(win, 1, 0, " COMMANDS ".center(SIDEBAR_W)[:SIDEBAR_W], hdr_attr)
-    _safe_addstr(win, 2, 0, "─" * SIDEBAR_W, _cp(_C_DIM) | curses.A_DIM)
-
-    row = 3
-    for i in range(scroll, len(_SIDEBAR)):
-        if row >= max_y - 1:
-            break
-        label, argv, _mode = _SIDEBAR[i]
-        if argv is None:
-            _safe_addstr(win, row, 0, label[:SIDEBAR_W], _cp(_C_HDR_SEC) | curses.A_DIM)
-        else:
-            is_cur = (i == sel_idx)
-            txt    = ("▶ " + label if is_cur else "  " + label)[:SIDEBAR_W].ljust(SIDEBAR_W)[:SIDEBAR_W]
-            if is_cur and focused:
-                attr = _cp(_C_SEL) | curses.A_BOLD
-            elif is_cur:
-                attr = _cp(_C_UNFOCUS) | curses.A_BOLD
-            else:
-                attr = _cp(_C_SIDEBAR)
-            _safe_addstr(win, row, 0, txt, attr)
-        row += 1
-
-    while row < max_y - 1:
-        _safe_addstr(win, row, 0, " " * SIDEBAR_W, _cp(_C_SIDEBAR))
-        row += 1
-
-    for r in range(1, max_y - 1):
-        try:
-            win.addch(r, SIDEBAR_W, ord("│"), _cp(_C_DIM) | curses.A_DIM)
-        except curses.error:
-            pass
+# _draw_sidebar lives in mlxs.tui.sidebar now.
+from mlxs.tui.sidebar import _draw_sidebar  # noqa: E402, F401
 
 
 # ── drawing: content sections ─────────────────────────────────────────────────
@@ -1148,11 +729,21 @@ def _draw_memory(win, snap: Snapshot, row: int, cx: int, cw: int) -> int:
             break
         filled, empty = _bar(frac, bar_w)
         pct = f"{frac * 100:4.0f}%"
+        # Color the filled portion by how much is USED. Bars stay green
+        # while there's healthy headroom, shift yellow once the machine
+        # crosses 70% utilization, and go red past 85% — matches the
+        # severity thresholds used by `mlx health`.
+        if frac < 0.70:
+            fill_attr = _cp(_C_GREEN) | curses.A_BOLD
+        elif frac < 0.85:
+            fill_attr = _cp(_C_YELLOW) | curses.A_BOLD
+        else:
+            fill_attr = _cp(_C_RED) | curses.A_BOLD
         _safe_addstr(win, row, cx + 2, label.ljust(8), _cp(_C_DIM))
         x = cx + 12
-        _safe_addstr(win, row, x, filled, _cp(_C_BAR_ON) | curses.A_BOLD); x += len(filled)
-        _safe_addstr(win, row, x, empty,  _cp(_C_DIM));                     x += len(empty) + 1
-        _safe_addstr(win, row, x, pct,    _cp(_C_DIM));                     x += len(pct) + 2
+        _safe_addstr(win, row, x, filled, fill_attr); x += len(filled)
+        _safe_addstr(win, row, x, empty,  _cp(_C_DIM)); x += len(empty) + 1
+        _safe_addstr(win, row, x, pct,    _cp(_C_DIM)); x += len(pct) + 2
         _safe_addstr(win, row, x, f"{gb:.1f}G  {suffix}", 0)
         row += 1
 
@@ -1307,8 +898,14 @@ def _draw_contexts(win, ctx_items: list[str], cfg: TuiConfig,
         except curses.error:
             pass
 
-    # ── right column: preview OR cross-checks ────────────────────────────────
-    if cfg.preview_mode == "composed":
+    # ── right column: capture output > preview > cross-checks ───────────────
+    # When the user hit Enter on a sidebar "capture" item, that command's
+    # output lives in cfg.capture_buffer and takes precedence over the
+    # context views until cleared (ESC / q).
+    if cfg.capture_buffer is not None:
+        _draw_capture_output(win, cfg.capture_buffer, body_start, right_x,
+                              right_w, max_y)
+    elif cfg.preview_mode == "composed":
         _draw_ctx_preview(win, stack, prev_scroll, body_start, right_x, right_w, max_y, ctx_items, ctx_idx, items)
     else:
         _draw_ctx_checks(win, stack, cfg, prev_scroll, body_start, right_x, right_w, max_y)
@@ -1330,38 +927,24 @@ def _draw_ctx_preview(win, stack: list[str], prev_scroll: int,
 
     if cur_kind == "avail":
         title = f" preview: {cur_payload} "
-        body_lines = _read_context_content(str(cur_payload))
+        body_text = "\n".join(_read_context_content(str(cur_payload)))
     else:
         if not stack:
             _safe_addstr(win, body_start, prev_x, " (stack empty — add entries to compose) ",
                          _cp(_C_DIM))
             return
-        composed = _build_system_prompt(stack)
-        body_lines = composed.splitlines()
+        body_text = _build_system_prompt(stack)
         total_tok = sum(int(read_meta(n).get("tokens", 0) or 0) for n in stack)
         title = f" composed stack  {total_tok:,} tok  {total_tok / _BUDGET_WINDOW * 100:.1f}% of 131K "
 
-    wrapped = _wrap_lines(body_lines, prev_w)
+    wrapped = _render_markdown(body_text, prev_w)
     _safe_addstr(win, body_start, prev_x, title[:prev_w], _cp(_C_CYAN) | curses.A_BOLD)
 
     r = body_start + 1
-    for line in wrapped[prev_scroll:]:
+    for segments in wrapped[prev_scroll:]:
         if r >= max_y - 1:
             break
-        stripped = line.lstrip()
-        if stripped.startswith("# "):
-            attr = _cp(_C_CYAN) | curses.A_BOLD
-        elif stripped.startswith("## "):
-            attr = _cp(_C_YELLOW) | curses.A_BOLD
-        elif stripped.startswith("### "):
-            attr = _cp(_C_DIM) | curses.A_BOLD
-        elif stripped.startswith(("- ", "* ", "> ")):
-            attr = _cp(_C_DIM)
-        elif stripped.startswith("```"):
-            attr = _cp(_C_GREEN)
-        else:
-            attr = 0
-        _safe_addstr(win, r, prev_x, line[:prev_w], attr)
+        _draw_md_segments(win, r, prev_x, prev_w, segments)
         r += 1
 
     total = len(wrapped)
@@ -1437,7 +1020,10 @@ def _draw_header(win, interval: int, next_refresh: float) -> None:
 
 def _draw_footer(win, focus: int, cfg: TuiConfig) -> None:
     max_y, max_x = win.getmaxyx()
-    if focus == FOCUS_SIDEBAR:
+    if cfg.capture_buffer is not None:
+        title = cfg.capture_buffer.get("title", "capture")
+        keys = f" q quit   PgUp/Dn scroll   ESC dismiss {title}   ⏎ re-run "
+    elif focus == FOCUS_SIDEBAR:
         keys = " q quit   ↑↓ nav   ⏎ launch   Tab→contexts   r refresh "
     else:
         n = len(cfg.stack)
@@ -1552,6 +1138,23 @@ def run(interval: int = 2) -> None:
                     curses.resizeterm(*win.getmaxyx())
                     break
 
+                # ── inline capture buffer: scroll / dismiss ────────────────
+                # Handled here so the capture pane can be driven from the
+                # keyboard while the sidebar keeps focus. ESC dismisses it
+                # (q quits the TUI outright — consistent with the rest of
+                # the UI, caught by the global handler above).
+                if cfg.capture_buffer is not None:
+                    buf = cfg.capture_buffer
+                    if ch == 27:
+                        cfg.capture_buffer = None
+                        break
+                    if ch == curses.KEY_NPAGE:
+                        buf["scroll"] = buf.get("scroll", 0) + 10
+                        break
+                    if ch == curses.KEY_PPAGE:
+                        buf["scroll"] = max(0, buf.get("scroll", 0) - 10)
+                        break
+
                 # ── sidebar ────────────────────────────────────────────────
                 if focus == FOCUS_SIDEBAR:
                     if ch in (curses.KEY_UP, ord("k")):
@@ -1578,8 +1181,12 @@ def run(interval: int = 2) -> None:
                             _serve_bg(win)
                             snap.refresh()
                         else:
+                            # capture mode → inline, not overlay. The output
+                            # lands in cfg.capture_buffer and the right pane
+                            # of the contexts panel renders it in place of
+                            # the composed-stack preview until dismissed.
                             label = _SIDEBAR[sidebar_sel][0]
-                            _run_capture(win, _mlx(*argv), label)
+                            _run_capture_inline(cfg, _mlx(*argv), label)
                         break
 
                     if ch in (curses.KEY_PPAGE,):

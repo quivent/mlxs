@@ -37,7 +37,7 @@ def _resolve_minds_root() -> Path:
 BRILLIANT_MINDS_ROOT = _resolve_minds_root()
 
 MIND_ROOT = Path.home() / ".mlx" / "mind"
-BUNDLED_MIND_DIR = Path(__file__).resolve().parents[2] / "mind"  # src/mlxs/mind/
+BUNDLED_MIND_DIR = Path(__file__).resolve().parents[2] / "mind"  # mlxs/mind/
 
 
 def _ensure_state_dir() -> None:

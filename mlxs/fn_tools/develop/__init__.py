@@ -29,6 +29,8 @@ from .session import (
     load_session,
     save_session,
 )
+from .hofstadter import tool_hofstadter
+from .hofstadter_forge import tool_hofstadter_forge
 from .shannon import tool_shannon
 from .suggest import tool_suggest
 from .tasks import tool_tasks
@@ -210,9 +212,59 @@ _DEVELOP_TOOLS: list[DevelopTool] = [
         handler=tool_shannon,
     ),
     DevelopTool(
+        name="hofstadter",
+        description=(
+            "Hofstadter-lens code analysis. Three angles on the strange-loop signature of mlxs. "
+            "mode=loops: sites of self-reference (functions naming themselves, files pointing at "
+            "themselves, contexts framing the reading system). Pass narrate=true for one playful "
+            "line per finding. mode=mirror: drift between documented self and actual self — "
+            "context frontmatter `tokens` claims vs. measured length, LLAMA.md command roster vs. "
+            "live _COMMANDS table. mode=analogy: parallel structure across modules — same name in "
+            "different files, or same parameter shape under different names."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File or directory (relative to project root). Ignored for mode=mirror.", "default": "."},
+                "mode": {"type": "string", "enum": ["loops", "mirror", "analogy"], "default": "loops"},
+                "narrate": {"type": "boolean", "description": "For mode=loops: emit one playful line per finding instead of structured site list.", "default": False},
+            },
+            "required": [],
+        },
+        handler=tool_hofstadter,
+    ),
+    DevelopTool(
+        name="hofstadter_forge",
+        description=(
+            "Forge — let Llama help write by hiding the boring filesystem and decision-of-code "
+            "part. op=pattern: describe an existing convention by reading code. op=scaffold: "
+            "create a stub file at the canonical path. op=wire: register a component (idempotent). "
+            "op=add: scaffold + wire in one call. op=edit: surgical anchor-based edit on any "
+            "project file (refused unless `old` appears exactly once). "
+            "Kinds: develop_tool | contrib_tool | context."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "op":          {"type": "string", "enum": ["pattern", "scaffold", "wire", "add", "edit"], "default": "pattern"},
+                "kind":        {"type": "string", "enum": ["develop_tool", "contrib_tool", "context"], "default": "develop_tool"},
+                "name":        {"type": "string", "description": "Component name (required for scaffold/wire/add)."},
+                "description": {"type": "string", "description": "One-line purpose; surfaces in registry and tool spec."},
+                "title":       {"type": "string", "description": "Human title for context kind."},
+                "body":        {"type": "string", "description": "Initial body text for context kind."},
+                "path":        {"type": "string", "description": "For op=edit: file path (relative to project root or user contexts)."},
+                "old":         {"type": "string", "description": "For op=edit: exact existing string to replace (must be unique)."},
+                "new":         {"type": "string", "description": "For op=edit: replacement string."},
+                "force":       {"type": "boolean", "description": "Overwrite existing file in scaffold/add.", "default": False},
+            },
+            "required": [],
+        },
+        handler=tool_hofstadter_forge,
+    ),
+    DevelopTool(
         name="minds",
         description=(
-            "Brilliant minds corpus access (81 historical figures). "
+            "Brilliant minds corpus access (85 historical figures). "
             "op=list: list all minds. op=load: return a mind's IDENTITY.md for injection as system context. "
             "op=search: search by keyword. depth=full adds research_philosophy.md."
         ),

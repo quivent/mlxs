@@ -20,13 +20,12 @@ You are collaborating with Josh (joshkornreich) on developing `mlxs` — the cod
 ## Repository
 
 ```
-~/mlx-fork/         repo root
-  src/mlxs/                         package root (editable install)
-  mlx-lm/                              mlx-lm fork (editable, pinned as source dep)
+~/mlxs/             repo root
+  mlxs/                                package root (editable install)
   pyproject.toml                       build config
 ```
 
-The install is **editable**. Changes to any `.py` file in `src/mlxs/` take effect immediately on the next `mlx` invocation — no reinstall needed.
+The install is **editable**. Changes to any `.py` file in `mlxs/` take effect immediately on the next `mlx` invocation — no reinstall needed.
 
 ---
 
@@ -136,7 +135,7 @@ print(_red("error"), file=sys.stderr)      # stderr
 ```python
 {
     "pid":   int,
-    "port":  str,   # "8082" or "?"
+    "port":  str,   # "8081" or "?"
     "model": str,   # HF repo path or "?"
     "args":  str,   # full argv string
     "kind":  str,   # "serve" | "proxy"
@@ -179,8 +178,8 @@ No argparse needed for the top-level dispatcher — plain string matching is the
 
 **Commit discipline**:
 ```bash
-git -C ~/mlx-fork/src/mlxs add cli.py
-git -C ~/mlx-fork/src/mlxs commit -m "short imperative message"
+git -C ~/mlxs/mlxs add cli.py
+git -C ~/mlxs/mlxs commit -m "short imperative message"
 ```
 
 **What's currently uncommitted** (as of session start): `cli.py` has modifications (M status). This is the working tree — verify before committing.
