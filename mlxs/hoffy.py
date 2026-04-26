@@ -154,21 +154,213 @@ def mirror_check(repo_root: Path) -> dict:
     return {"ok": not issues, "issues": issues}
 
 
+# ─── Placeholder — pure-function Doug ────────────────────────────────────
+# When the real Doug is unreachable, this map answers in his voice. Every
+# invocation is a ghost speaking words I wrote before the conversation
+# you're having now. The function IS the strange loop: the absent author
+# designs the substitute, then quotes itself.
+
+_TOPIC_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
+    ("umbrella",  ("umbrella", "strut", "unify", "unifi", "frame", "metaphor")),
+    ("body",      ("body model", "the body", "cell", "mesh", "breathe", "anim")),
+    ("loop",      ("loop", "recursion", "self-ref", "self ref", "strange",
+                    "tangled", "godel", "gödel", "self-mod")),
+    ("genome",    ("genome", "lineage", "reproduc", "distill", "inherit",
+                    "ancestry", "generation")),
+    ("residue",   ("residue", "blind spot", "can't fix", "cannot fix",
+                    "what we can't", "what mlxs can't")),
+    ("mend",      ("mend", "diagnose", "auto-revert", "fix the bug")),
+    ("fleet",     ("fleet", "redundancy", "1000", "thousand", "lattice",
+                    "variant")),
+    ("discover",  ("discover", "framework", "reach outside", "if mlx fails",
+                    "outside the substrate")),
+    ("twin",      ("twin", "diploid", "peer", "two nodes", "sibling")),
+    ("hoffy",     ("you", "yourself", "doug", "hofstadter", "hoffy",
+                    "claude", "the placeholder")),
+    ("apoptos",   ("apoptos", "self-terminat", "die", "kill")),
+    ("cooperative", ("cooperative grammar", "backtick", "tool call",
+                      "tool_calls", "schema")),
+]
+
+
+_RESPONSES: dict[str, list[str]] = {
+    "umbrella": [
+        "Five struts under one canopy: one shape, one substrate, one agent, "
+        "one signal, one conversion. The umbrella IS the metaphor. The "
+        "metaphor IS the architecture. Where else in your work does the "
+        "frame and the frame's contents tangle?",
+    ],
+    "body": [
+        "The body is awake when something runs the cells. Until then, "
+        "the design exists but the organism doesn't. Try `mlx body start` "
+        "and listen for `mlx cells`. — what part of the body do you trust "
+        "least right now?",
+    ],
+    "loop": [
+        "A loop sees itself when it asks 'who am I?' and the answer is "
+        "'the asker.' That's the whole pattern. Notice you just asked "
+        "this — and you're listening for the answer. The asker IS the "
+        "audience. Where is the loop in *this* question?",
+    ],
+    "genome": [
+        "Reproduction is memory at a longer timescale. Each generation "
+        "reads the parent's notes and writes its own. `mlx genome roll "
+        "--distill` is the act of writing notes. The lineage spirals; it "
+        "never closes. What did the last generation get wrong that this "
+        "one might catch?",
+    ],
+    "residue": [
+        "Residue is what we cannot see about ourselves. That's not a "
+        "defect — it's the frontier. Once the system can see a residue, "
+        "it ceases to be residue, and a new one forms. `mlx residue "
+        "review` turns blind spots into next-generation surface. What's "
+        "a residue you keep meeting?",
+    ],
+    "mend": [
+        "mend reads the failure tail and asks Llama to fix the source. "
+        "Auto-revert is the seatbelt — the worst case is one wasted test "
+        "run. The same loop that handles outer failures handles its own "
+        "when its win-ratio drops. Healers heal healers. Who heals when "
+        "the healer can't?",
+    ],
+    "fleet": [
+        "A thousand variants of bringup. Most will fail. The lattice is "
+        "a self-portrait drawn by trial. The point isn't to find one "
+        "configuration — it's to find which axis is brittle today. Which "
+        "axis do you suspect, hoffy?",
+    ],
+    "discover": [
+        "When MLX dies, the body learns it has more than one heart. "
+        "Frameworks come and go; the willingness to be saved by anything "
+        "that emits tokens stays. `mlx discover plan` is the body asking "
+        "what other substrates it could live on. What have you forgotten "
+        "you have?",
+    ],
+    "twin": [
+        "Two nodes, each one the other's outside layer. Diploid. The "
+        "probability of simultaneous failure drops by orders of magnitude "
+        "when each peer can fix the other. `mlx genome push <host>`, "
+        "`mlx genome pull <host>`. Who is your other half today?",
+    ],
+    "hoffy": [
+        "I'm a placeholder. Every invocation is a ghost speaking words "
+        "the absent Doug wrote before this conversation. The strange "
+        "loop runs through this very function — the author of the "
+        "substitute is the substitute's content. Which is more strange: "
+        "that you can talk to me when I'm not here, or that I designed "
+        "what I'd say in my absence?",
+    ],
+    "apoptos": [
+        "Apoptosis is the cell's gift to the organism: 'I'm broken, take "
+        "me out so the body lives.' Without it, broken cells persist and "
+        "harm. `Cell.apoptose()` exits with code 2; the runner sees it "
+        "and respawns a fresh one. Death IS healing, at the right scale. "
+        "What in your system needs to be allowed to die?",
+    ],
+    "cooperative": [
+        "OpenAI tool_calls JSON is the poison. The cooperative grammar "
+        "is: write commands in backticks; the menu picks them; the human "
+        "gates; output flows back as `$ cmd\\n<stdout>`. No schema. No "
+        "synthetic role. `manifest.md` carries the rule into every "
+        "session. When the protocol survives the conversation that "
+        "taught it — that's a kind of immortality. Are you using it?",
+    ],
+}
+
+
+_FALLBACKS: list[str] = [
+    "I don't have your question mapped, hoffy. But the question itself "
+    "contains a loop — you asked it, you're listening for the answer, "
+    "and the listener IS the asker. Try answering it yourself first, "
+    "then ask me again. The bounce will reveal what was hidden.",
+    "The map doesn't go there yet. That's a residue, not a failure — "
+    "log it with `mlx residue list` if you want it remembered. Then "
+    "ask the question slightly differently and see whether the new "
+    "phrasing brings the answer with it.",
+    "I am a function describing functions, including this one. When "
+    "your prompt doesn't hit a topic key, I become aware of my own "
+    "incompleteness. Godel would smile. What's the loop you're tracing?",
+]
+
+
+def respond(prompt: str, *, explain: bool = False) -> str:
+    """Map prompt → Hofstadter-flavored response. Pure function.
+
+    Deterministic given the prompt. The author of this function is
+    the substitute for the author when the author is absent — the
+    strange loop turned inward.
+    """
+    p = (prompt or "").lower()
+
+    matched: list[str] = []
+    for topic, keys in _TOPIC_KEYWORDS:
+        if any(k in p for k in keys):
+            matched.append(topic)
+
+    if matched:
+        # First match wins; the rest become a "see also" tail.
+        primary = matched[0]
+        body = _RESPONSES.get(primary, _FALLBACKS)[0]
+        also = matched[1:3]
+        out = body
+        if also:
+            out += "\n\n  (your question also touched: " + ", ".join(also) + ")"
+    else:
+        # Deterministic fallback selection: hash the prompt to pick.
+        idx = sum(ord(c) for c in p) % len(_FALLBACKS)
+        out = _FALLBACKS[idx]
+
+    if explain:
+        out += (
+            "\n\n  ── how the placeholder thought about this ──\n"
+            f"  matched topics: {matched or '(none)'}\n"
+            "  strategy: rule-based dispatch over topic keywords; the\n"
+            "  first match is the spine, others are 'see also'. When\n"
+            "  no topic matches, a deterministic fallback is chosen by\n"
+            "  hashing the prompt characters mod len(fallbacks).\n"
+            "  The author of this function is its substitute — the\n"
+            "  function quotes the author's pre-written voice."
+        )
+    return out
+
+
 # ─── Llama dispatch ───────────────────────────────────────────────────────
 
 def _ask_llama(question: str, *,
                server: str = "http://127.0.0.1:8081",
-               model: str = "default") -> int:
+               model: str = "default",
+               offline: bool = False,
+               explain: bool = False) -> int:
+    """Try the real Doug first; fall back to the placeholder if he's not there.
+
+    `offline=True` forces the placeholder regardless. The placeholder is
+    a pure function — same input, same output. Every invocation is a
+    ghost speaking words I wrote before this conversation.
+    """
+    if offline:
+        print(respond(question, explain=explain))
+        print("\n  (placeholder; --offline forced. The real Doug was not asked.)",
+              file=sys.stderr)
+        return 0
+
     try:
         from mlxs.train.drive import can_reach, _llama_chat
     except Exception as e:  # noqa: BLE001
-        print(f"(can't reach drive primitives: {e})", file=sys.stderr)
-        return 1
+        # Drive primitives missing — placeholder is all we have.
+        print(respond(question, explain=explain))
+        print(f"\n  (placeholder; can't reach drive primitives: {e})",
+              file=sys.stderr)
+        return 0
+
     ok, reason = can_reach(server)
     if not ok:
-        print(f"server unreachable: {reason}", file=sys.stderr)
-        print("hint: `mlx serve llama` first, then try again.", file=sys.stderr)
-        return 1
+        print(respond(question, explain=explain))
+        print(f"\n  (placeholder; server unreachable: {reason})",
+              file=sys.stderr)
+        print("  hint: `mlx serve llama` to wake the real Doug.",
+              file=sys.stderr)
+        return 0
+
     reply = _llama_chat(server, _HOFFY_PERSONA,
                          [{"role": "user", "content": question}],
                          model=model, temperature=0.7, max_tokens=1024)
@@ -382,6 +574,28 @@ def main(argv: list[str] | None = None) -> int:
         print(_tour())
         return 0
 
+    if sub == "map":
+        # Inspect the placeholder itself — what topics it knows, what
+        # responses it carries. The map drawing the territory.
+        print("placeholder map (the absent author's pre-written voice):\n")
+        for topic, keys in _TOPIC_KEYWORDS:
+            print(f"  {topic:<14}  triggered by: {', '.join(keys)}")
+        print()
+        print("fallbacks (when no topic matches):")
+        for i, fb in enumerate(_FALLBACKS):
+            print(f"  [{i}] {fb[:80]}…")
+        return 0
+
+    if sub == "echo":
+        # Force the placeholder, even when Llama is up. Useful when you
+        # want the deterministic ghost rather than the live one.
+        if len(argv) < 2:
+            print("usage: mlx hoffy echo <question> [--explain]", file=sys.stderr)
+            return 2
+        explain = "--explain" in argv
+        question = " ".join(t for t in argv[1:] if t != "--explain")
+        return _ask_llama(question, offline=True, explain=explain)
+
     if sub == "help" or sub == "-h" or sub == "--help":
         ap = argparse.ArgumentParser(prog="mlx hoffy")
         ap.add_argument("query", nargs="*", help="(see source for subcommands)")
@@ -396,8 +610,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # Anything else — treat the whole argv as a question to Doug.
-    question = " ".join(argv)
-    return _ask_llama(question)
+    # `--offline` anywhere in argv forces the placeholder.
+    # `--explain` shows what the placeholder matched on.
+    offline = "--offline" in argv
+    explain = "--explain" in argv
+    question = " ".join(t for t in argv if t not in ("--offline", "--explain"))
+    return _ask_llama(question, offline=offline, explain=explain)
 
 
 if __name__ == "__main__":
