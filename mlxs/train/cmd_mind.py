@@ -60,6 +60,14 @@ def _render_summary(s: dict) -> str:
     add(f"    path     {s.get('path')}")
     add(f"    bytes    {_human_bytes(s.get('bytes'))}")
     add(f"    born     {_human_age(s.get('db_birth'))} ago")
+    mem = s.get("memory") or {}
+    if mem:
+        mmap_on = int(mem.get("mmap_size", 0)) > 0
+        wal_on = str(mem.get("journal_mode", "")).lower() == "wal"
+        marker = _green("✓") if (mmap_on and wal_on) else _yellow("·")
+        residency = "resident" if (mmap_on and wal_on) else "partial-residency"
+        add(f"    memory   {marker} {residency}  "
+            + _dim(f"(mmap≤{mem.get('mmap_size_human', '?')}, journal={mem.get('journal_mode', '?')})"))
     add("")
     add(_bold("  Tables"))
     for t in ("sessions", "turns", "adapters", "patterns",
@@ -131,6 +139,8 @@ def _cmd_train_mind(argv: list[str]) -> int:
                     help="Look up one model by alias")
     ap.add_argument("--json", action="store_true",
                     help="Emit summary as JSON")
+    ap.add_argument("--memory", action="store_true",
+                    help="Show the mind's memory layout (mmap, WAL, page cache)")
     args = ap.parse_args(argv)
 
     if args.help:
@@ -147,6 +157,42 @@ def _cmd_train_mind(argv: list[str]) -> int:
             print(_green(f"  backup → {path}"))
         else:
             print(_yellow("  no backup written (no DB yet?)"))
+        return 0
+
+    if args.memory:
+        layout = db.memory_layout()
+        print(_bold(_yellow("[mind memory layout]")))
+        print()
+        if not layout:
+            print(_dim("  (db not initialized yet)"))
+            return 0
+        labels = {
+            "mmap_size":         "mmap size (configured upper bound)",
+            "mmap_size_human":   "mmap size (human)",
+            "page_size":         "page size",
+            "page_count":        "pages on disk",
+            "cache_size":        "page cache (negative = KiB)",
+            "journal_mode":      "journal mode",
+            "synchronous":       "synchronous mode",
+            "temp_store":        "temp store",
+            "foreign_keys":      "FK enforcement",
+            "bytes_in_db":       "bytes in db (page_size × page_count)",
+            "disk_bytes":        "bytes on disk",
+        }
+        width = max(len(v) for v in labels.values())
+        for k, lbl in labels.items():
+            v = layout.get(k)
+            if v is None:
+                continue
+            print(f"  {_cyan(lbl.ljust(width))}  {v}")
+        print()
+        wal = str(layout.get("journal_mode", "")).lower() == "wal"
+        mmap_on = int(layout.get("mmap_size", 0)) > 0
+        if mmap_on and wal:
+            print(_green("  ✓ mind is RESIDENT — mmap'd into address space, WAL on, "
+                         "concurrent readers safe"))
+        else:
+            print(_yellow("  ⚠ partial residency — pragmas may not have applied"))
         return 0
 
     if args.search is not None:

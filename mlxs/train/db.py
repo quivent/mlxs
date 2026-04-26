@@ -345,17 +345,82 @@ def _ensure_user_db() -> Path:
     return p
 
 
+# ─── Memory residency ────────────────────────────────────────────────────
+#
+# A file on disk is a journal. A memory is something the body holds in
+# its body. SQLite supports mmap'ing the entire DB file into the process
+# address space — reads then become direct memory access, no syscall
+# overhead per query. WAL journal mode permits concurrent readers
+# (multiple `mlx` processes querying the same mind without blocking).
+# Together these turn the mind from "a file we read" into "a contiguous
+# region of our memory."
+
+MMAP_SIZE_BYTES = 256 * 1024 * 1024   # 256 MiB upper bound (lazy — only
+                                       # actual pages are paged in)
+PAGE_CACHE_KIB  = 65536                # 64 MiB of in-memory page cache
+
+
+def _apply_residency_pragmas(conn: sqlite3.Connection) -> None:
+    """Map the DB into memory, enable WAL, configure the page cache.
+
+    Idempotent — every connect() re-applies these. journal_mode and
+    synchronous are persisted in the DB header; the rest are
+    per-connection.
+    """
+    cur = conn.cursor()
+    cur.execute(f"PRAGMA mmap_size = {MMAP_SIZE_BYTES}")
+    cur.execute(f"PRAGMA cache_size = -{PAGE_CACHE_KIB}")
+    cur.execute("PRAGMA journal_mode = WAL")
+    cur.execute("PRAGMA synchronous = NORMAL")
+    cur.execute("PRAGMA temp_store = MEMORY")
+    cur.execute("PRAGMA foreign_keys = ON")
+
+
+def memory_layout() -> dict:
+    """Snapshot the current SQLite memory configuration.
+
+    Surfaced by `mlx train mind --memory` — confirms mmap is sized
+    correctly, WAL is on, page cache is configured.
+    """
+    out: dict = {}
+    p = db_path()
+    if not p.exists():
+        return out
+    try:
+        conn = sqlite3.connect(str(p))
+        try:
+            _apply_residency_pragmas(conn)
+            cur = conn.cursor()
+            for k in ("mmap_size", "cache_size", "journal_mode",
+                      "synchronous", "temp_store", "page_size",
+                      "page_count", "foreign_keys"):
+                row = cur.execute(f"PRAGMA {k}").fetchone()
+                if row is not None:
+                    out[k] = row[0]
+            if "page_size" in out and "page_count" in out:
+                out["bytes_in_db"] = int(out["page_size"]) * int(out["page_count"])
+            out["disk_bytes"] = p.stat().st_size
+            out["mmap_size_human"] = (
+                f"{int(out.get('mmap_size', 0)) / (1024 ** 2):.0f} MiB"
+            )
+        finally:
+            conn.close()
+    except Exception as e:
+        out["error"] = str(e)
+    return out
+
+
 @contextmanager
 def connect():
-    """Yield a sqlite3.Connection. Caller commits.
+    """Yield a sqlite3.Connection with the mind RESIDENT in memory.
 
-    Always uses the user-writable DB. If a compiled seed lives next to
-    the package and the user DB is missing, it's copied first.
+    Every connection runs `_apply_residency_pragmas`: mmap the DB file
+    into our address space, set up the page cache, enable WAL.
     """
     p = _ensure_user_db()
     conn = sqlite3.connect(str(p))
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
+    _apply_residency_pragmas(conn)
     try:
         yield conn
     finally:
@@ -492,12 +557,14 @@ def stats() -> dict:
     """Quick row counts for every table — used by `mlx train mind`.
 
     Always ensures the DB exists (creating from seed or fresh) so the
-    `mlx train mind` dashboard never reports `?` on an uninitialized
-    machine.
+    `mlx train mind` dashboard never reports `?`. Also surfaces the
+    mmap configuration so the dashboard can show the mind is RESIDENT,
+    not just durable.
     """
     p = _ensure_user_db()
     out: dict[str, Any] = {"path": str(p), "exists": p.exists(),
-                           "bytes": p.stat().st_size if p.exists() else 0}
+                           "bytes": p.stat().st_size if p.exists() else 0,
+                           "memory": memory_layout()}
     try:
         with connect() as c:
             cur = c.cursor()
