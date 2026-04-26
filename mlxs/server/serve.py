@@ -101,7 +101,27 @@ MTP = _split_argv()
 _orig_load = mlx_utils.load
 
 
+def _resolve_hf_cache_path(path):
+    """If path is a HuggingFace cache dir (blobs/refs/snapshots), resolve to the latest snapshot."""
+    p = Path(path)
+    snapshots = p / "snapshots"
+    if snapshots.is_dir() and not (p / "config.json").exists():
+        # Pick the snapshot pointed to by refs/main, or fall back to the first snapshot
+        refs_main = p / "refs" / "main"
+        if refs_main.exists():
+            ref = refs_main.read_text().strip()
+            candidate = snapshots / ref
+            if candidate.is_dir():
+                return str(candidate)
+        # Fall back: pick the most recently modified snapshot
+        children = sorted(snapshots.iterdir(), key=lambda d: d.stat().st_mtime, reverse=True)
+        if children:
+            return str(children[0])
+    return path
+
+
 def _patched_load(path_or_hf_repo, *a, **kw):
+    path_or_hf_repo = _resolve_hf_cache_path(path_or_hf_repo)
     _log(f"loading {bold(path_or_hf_repo)}")
     try:
         model, tok = _orig_load(path_or_hf_repo, *a, **kw)
@@ -189,7 +209,12 @@ _orig_mp_load = mlx_server.ModelProvider.load
 
 
 def _lenient_mp_load(self, model_path, adapter_path=None, draft_model_path=None):
-    if model_path not in self.default_model_map:
+    # mlx_lm renamed the registered-aliases dict from `_model_map` to
+    # `default_model_map`. Fall back across both names so the patch keeps
+    # working against either upstream version.
+    aliases = getattr(self, "default_model_map", None) \
+        or getattr(self, "_model_map", None) or {}
+    if model_path not in aliases:
         default = self.cli_args.model
         if default is not None:
             model_path = default
