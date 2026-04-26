@@ -97,6 +97,7 @@ GROUPS = [
         ("corpus",        "dump the suite's surface as model-training corpus"),
         ("drive",         "Llama-as-driver — a model operates this CLI directly"),
         ("code",          "Llama-as-coder — read/edit/write/test, auto-revert on failure"),
+        ("architect",     "Llama-as-architect — cores · memory · model arch (read-mostly)"),
     ]),
     ("Self",         _dim,     [
         ("test",          "104+ self-tests in 0.2s — `mlx train test`"),
