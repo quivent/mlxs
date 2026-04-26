@@ -381,9 +381,27 @@ def _cmd_train_scan(argv: list[str]) -> int:
                     help="One-line summary instead of full dashboard")
     ap.add_argument("--json", action="store_true",
                     help="Emit raw scan data as JSON instead of rendered text")
+    ap.add_argument("--folder", default=None,
+                    help="Precision mode: deep-walk one folder")
+    ap.add_argument("--depth", type=int, default=4,
+                    help="Max recursion depth for --folder (default 4)")
+    ap.add_argument("--filter", default=None,
+                    help="Only files with this extension (e.g. .safetensors)")
+    ap.add_argument("--by-size", action="store_true",
+                    help="With --folder: sort listing by size (else by recency)")
+    ap.add_argument("--top", type=int, default=40,
+                    help="With --folder: cap to first N files (default 40)")
     args = ap.parse_args(argv)
     if args.help:
         _print_help()
+        return 0
+
+    if args.folder:
+        print(_render_folder_scan(
+            Path(args.folder).expanduser(),
+            depth=args.depth, ext_filter=args.filter,
+            by_size=args.by_size, top=args.top,
+        ))
         return 0
 
     if args.json:
@@ -415,13 +433,157 @@ def _cmd_train_scan(argv: list[str]) -> int:
 def _print_help() -> None:
     print(_bold("mlx train scan") + " — laser scan of everything on this machine")
     print()
-    print(_bold(_yellow("Usage")))
-    print("  mlx train scan                full dashboard")
-    print("  mlx train scan --json         raw JSON for piping/scripting")
+    print(_bold(_yellow("Modes")))
+    print("  mlx train scan                            full dashboard")
+    print("  mlx train scan --json                     raw JSON for piping/scripting")
+    print("  mlx train scan --folder PATH              precision: deep-walk one folder")
+    print("  mlx train scan --folder PATH --depth N    cap recursion depth (default 4)")
+    print("  mlx train scan --folder PATH --filter .safetensors")
+    print("  mlx train scan --folder PATH --by-size    sort by file size, not recency")
+    print("  mlx train scan --folder PATH --top 20     show first 20 files")
     print()
-    print(_bold(_yellow("What it covers")))
+    print(_bold(_yellow("Dashboard covers")))
     print("  hardware · memory · registry minds · projects.db · trained adapters")
     print("  datasets · fused models · HF cache · recent runs · reports")
     print("  active sessions · LISTEN ports · mlx processes · anomalies")
     print()
-    print(_dim(f"  read-only — does not load any model. Schema: {SCHEMA_VERSION}"))
+    print(_bold(_yellow("Folder mode emits")))
+    print("  total file count + bytes")
+    print("  per-extension breakdown (with friendly labels — safetensors / gguf / jsonl …)")
+    print("  per-directory breakdown (top by size)")
+    print("  per-file listing (top by size or recency)")
+    print()
+    print(_dim(f"  read-only. Schema: {SCHEMA_VERSION}"))
+
+
+# ─── Folder / precision scan ──────────────────────────────────────────────
+
+_KNOWN_EXTS = {
+    ".safetensors": "safetensors",
+    ".gguf":        "gguf model",
+    ".bin":         "binary weights",
+    ".pt":          "torch pickle",
+    ".jsonl":       "jsonl record stream",
+    ".json":        "json document",
+    ".md":          "markdown",
+    ".yaml":        "yaml config",
+    ".yml":         "yaml config",
+    ".txt":         "plain text",
+    ".py":          "python source",
+    ".db":          "sqlite database",
+    ".log":         "log file",
+}
+
+
+def _walk_with_depth(root: Path, max_depth: int):
+    """Yield (path, depth_from_root). Skips dot-dirs (except .mlx)."""
+    if not root.exists():
+        return
+    root = root.resolve()
+    yield root, 0
+    if max_depth < 1:
+        return
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack:
+        cur, d = stack.pop()
+        if d >= max_depth:
+            continue
+        try:
+            for child in sorted(cur.iterdir()):
+                if child.name.startswith(".") and child.name not in (".mlx",):
+                    continue
+                yield child, d + 1
+                if child.is_dir():
+                    stack.append((child, d + 1))
+        except (PermissionError, OSError):
+            continue
+
+
+def _render_folder_scan(root: Path, *, depth: int, ext_filter: str | None,
+                       by_size: bool, top: int) -> str:
+    if not root.exists():
+        return _red(f"  not found: {root}")
+    rule = "═" * 78
+    lines = [rule,
+             f"  [scan]  precision  ·  {root}  ·  depth={depth}"
+             + (f"  filter={ext_filter}" if ext_filter else ""),
+             rule, ""]
+
+    files: list[tuple[Path, int, float]] = []
+    by_ext: Counter = Counter()
+    by_ext_size: Counter = Counter()
+    by_dir_count: Counter = Counter()
+    by_dir_size: Counter = Counter()
+    n_dirs = 0
+
+    for p, d in _walk_with_depth(root, depth):
+        if p.is_dir():
+            n_dirs += 1
+            continue
+        try:
+            ext = p.suffix.lower()
+            if ext_filter and ext != ext_filter:
+                continue
+            size = p.stat().st_size
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        files.append((p, size, mtime))
+        by_ext[ext] += 1
+        by_ext_size[ext] += size
+        try:
+            rel = p.parent.relative_to(root)
+            by_dir_count[str(rel)] += 1
+            by_dir_size[str(rel)] += size
+        except ValueError:
+            by_dir_count["."] += 1
+            by_dir_size["."] += size
+
+    total = sum(by_ext_size.values())
+    lines.append(_bold("  totals"))
+    lines.append(f"    {len(files):>6} files in {n_dirs} folders   "
+                 f"{_dim(_human_bytes(total))}")
+    lines.append("")
+
+    if by_ext:
+        lines.append(_bold("  by extension"))
+        for ext, n in by_ext.most_common(20):
+            label = _KNOWN_EXTS.get(ext, "")
+            lines.append(f"    {(ext or '<no-ext>'):14s}  {n:>6}  "
+                         f"{_dim(_human_bytes(by_ext_size[ext]).rjust(10))}  {_dim(label)}")
+        lines.append("")
+
+    if by_dir_size:
+        lines.append(_bold("  by directory  (top 12 by size)"))
+        for dpath, sz in by_dir_size.most_common(12):
+            n = by_dir_count[dpath]
+            lines.append(f"    {(dpath or '.')[:50]:50s}  {n:>5} files  "
+                         f"{_dim(_human_bytes(sz).rjust(10))}")
+        lines.append("")
+
+    if files:
+        title = "by size" if by_size else "most recent"
+        lines.append(_bold(f"  files  ({title}, top {top})"))
+        if by_size:
+            files.sort(key=lambda t: -t[1])
+        else:
+            files.sort(key=lambda t: -t[2])
+        for p, size, mtime in files[:top]:
+            try:
+                rel = p.relative_to(root)
+            except ValueError:
+                rel = p
+            age = time.time() - mtime
+            if age < 3600:
+                age_s = f"{int(age/60)}m"
+            elif age < 86400:
+                age_s = f"{age/3600:.1f}h"
+            else:
+                age_s = f"{age/86400:.1f}d"
+            lines.append(f"    {_human_bytes(size).rjust(10)}  "
+                         f"{age_s.rjust(6)} ago  "
+                         f"{_dim(str(rel))}")
+        lines.append("")
+
+    lines.append(rule)
+    return "\n".join(lines)

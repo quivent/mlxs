@@ -14294,6 +14294,9 @@ def _cmd_train_router(argv: list[str]) -> int:
     if argv and argv[0] == "corpus":
         from mlxs.train.corpus import _cmd_train_corpus
         return _cmd_train_corpus(argv[1:])
+    if argv and argv[0] == "mind":
+        from mlxs.train.cmd_mind import _cmd_train_mind
+        return _cmd_train_mind(argv[1:])
     # Fallthrough: existing apply-based train implementation
     return _cmd_train(argv)
 

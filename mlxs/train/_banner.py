@@ -97,6 +97,8 @@ GROUPS = [
     ]),
     ("Self",         _dim,     [
         ("test",          "104+ self-tests in 0.2s — `mlx train test`"),
+        ("mind",           "the system's persistent memory (SQLite, embedded when compiled)"),
+        ("corpus",         "dump the suite's surface as model-training corpus"),
         ("help",           "this screen"),
     ]),
 ]
