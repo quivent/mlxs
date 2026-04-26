@@ -1,0 +1,224 @@
+"""residue — the Godel residue tracker.
+
+What mend cannot fix gets logged here. Once enough has accumulated, a Llama
+session reads the residue and proposes new diagnostic capabilities the
+system currently lacks. This is the layer that turns blind spots into
+training surface.
+
+Storage: append-only JSONL at ~/.mlx/residue.jsonl. Each row:
+  {ts, sig, attempts, outcome, raw_tail}
+
+Review writes a context block at mlxs/contexts/residue-review-<n>.md
+which can be added to the stack to teach future Llama sessions about
+the bug classes mlxs hasn't yet learned to handle.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+RESIDUE_PATH = Path.home() / ".mlx" / "residue.jsonl"
+_IN_TREE_CONTEXTS = Path(__file__).parent / "contexts"
+
+_REVIEW_SYSTEM = """\
+You are reviewing the residue: failures the mlxs self-healing system
+could not diagnose or fix on its own.
+
+Your job is to propose new diagnostic capabilities. Not fixes for any
+single residue entry — capabilities the system currently lacks that
+would convert recurring residue into routine handling.
+
+INPUT will be a residue tail block <residue>...</residue>.
+
+Your reply MUST contain one block:
+
+  <capabilities>
+  # Proposed capabilities
+  - Capability name: short prose. What it would observe; what action it
+    would dispatch; which existing surface (mend, preflight, watchdog,
+    architect) would host it.
+  - ...
+  </capabilities>
+
+Rules:
+  - At most 5 proposals. Quality over quantity.
+  - Each proposal must point at an existing surface that could host it.
+  - Skip residue entries that look like one-off environment quirks.
+  - Look for patterns across multiple entries: "we keep seeing X" beats
+    "we saw X once."
+"""
+
+
+def log_residue(sig: str, *, attempts: list[dict] | None = None,
+                outcome: str = "unknown",
+                raw_tail: str = "") -> None:
+    """Append one residue entry."""
+    RESIDUE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "ts": time.time(),
+        "sig": sig[:200],
+        "attempts": attempts or [],
+        "outcome": outcome,
+        "raw_tail": raw_tail[-1000:],
+    }
+    try:
+        with RESIDUE_PATH.open("a") as f:
+            f.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+
+
+def read_residue(*, limit: int | None = None) -> list[dict]:
+    if not RESIDUE_PATH.exists():
+        return []
+    out: list[dict] = []
+    try:
+        with RESIDUE_PATH.open() as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        pass
+    if limit is not None:
+        out = out[-limit:]
+    return out
+
+
+def clear_residue() -> int:
+    if not RESIDUE_PATH.exists():
+        return 0
+    try:
+        RESIDUE_PATH.write_text("")
+    except OSError:
+        return -1
+    return 0
+
+
+def review_via_llama(server: str = "http://127.0.0.1:8081", *,
+                      model: str = "default",
+                      limit: int = 50) -> dict[str, Any]:
+    """Ask Llama to propose new capabilities from the residue. Returns
+    {'capabilities': str, 'raw': str}.
+    """
+    from mlxs.train.drive import can_reach, _llama_chat
+    ok, reason = can_reach(server)
+    if not ok:
+        raise RuntimeError(f"server unreachable: {reason}")
+
+    rows = read_residue(limit=limit)
+    if not rows:
+        return {"capabilities": "(residue empty)", "raw": ""}
+
+    block_lines: list[str] = []
+    for r in rows:
+        block_lines.append(
+            f"- ts={r.get('ts', 0):.0f}  outcome={r.get('outcome', '?')}  "
+            f"sig={r.get('sig', '')[:120]}")
+    block = "\n".join(block_lines)
+
+    history = [{"role": "user",
+                "content": f"<residue>\n{block}\n</residue>"}]
+    reply = _llama_chat(server, _REVIEW_SYSTEM, history,
+                        model=model, temperature=0.3, max_tokens=2048)
+
+    import re
+    m = re.search(r"<capabilities>(.*?)</capabilities>", reply, re.S | re.I)
+    return {
+        "capabilities": (m.group(1).strip() if m else ""),
+        "raw": reply,
+    }
+
+
+def write_review_context(capabilities_text: str) -> Path:
+    """Persist a residue-review as an in-tree context, numbered."""
+    _IN_TREE_CONTEXTS.mkdir(parents=True, exist_ok=True)
+    n = sum(1 for p in _IN_TREE_CONTEXTS.glob("residue-review-*.md")) + 1
+    path = _IN_TREE_CONTEXTS / f"residue-review-{n}.md"
+    body = (
+        f"---\nname: residue-review-{n}\n"
+        f"title: \"Residue Review {n} — Proposed Capabilities\"\n"
+        f"source: contexts/residue-review-{n}.md (in-tree at mlxs/mlxs/contexts/)\n"
+        f"description: \"Llama-proposed new diagnostic capabilities derived "
+        f"from accumulated residue. Auto-generated by mlx residue review.\"\n"
+        f"tags: [\"mlxs\", \"residue\", \"capabilities\", \"review-{n}\"]\n"
+        f"---\n"
+    ) + capabilities_text + "\n"
+    path.write_text(body)
+    return path
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="mlx residue",
+                                  description="Track and review the bugs "
+                                              "mlxs cannot yet self-fix.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", help="Show residue entries")
+    p_list.add_argument("--n", type=int, default=20)
+
+    sub.add_parser("count", help="Print number of residue entries")
+
+    p_review = sub.add_parser("review",
+                               help="Ask Llama to propose new capabilities; "
+                                    "writes a context block")
+    p_review.add_argument("--server", default="http://127.0.0.1:8081")
+    p_review.add_argument("--model", default="default")
+    p_review.add_argument("--limit", type=int, default=50)
+    p_review.add_argument("--no-write", action="store_true",
+                           help="Print review but don't persist to a context")
+
+    sub.add_parser("clear", help="Truncate the residue log")
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "list":
+        rows = read_residue(limit=args.n)
+        if not rows:
+            print("(residue empty)")
+            return 0
+        for r in rows:
+            print(f"  {r.get('ts', 0):.0f}  {r.get('outcome', '?'):<12}  "
+                  f"{r.get('sig', '')[:80]}")
+        return 0
+
+    if args.cmd == "count":
+        print(len(read_residue()))
+        return 0
+
+    if args.cmd == "review":
+        try:
+            result = review_via_llama(server=args.server, model=args.model,
+                                       limit=args.limit)
+        except RuntimeError as e:
+            print(f"review failed: {e}", file=sys.stderr)
+            return 1
+        caps = result.get("capabilities", "")
+        if not caps:
+            print("(no capabilities returned)", file=sys.stderr)
+            return 1
+        print(caps)
+        if not args.no_write:
+            path = write_review_context(caps)
+            print(f"\n[wrote] {path}", file=sys.stderr)
+        return 0
+
+    if args.cmd == "clear":
+        clear_residue()
+        print("residue cleared")
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

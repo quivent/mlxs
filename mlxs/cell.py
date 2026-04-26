@@ -111,6 +111,7 @@ class Cell:
     def apoptose(self, reason: str) -> None:
         """Self-terminate. The watchdog (or a peer) restarts a fresh instance."""
         self.heartbeat(event="apoptosis", reason=reason)
+        emit_signal("apoptosis", name=self.name, reason=reason)
         sys.exit(APOPTOSIS_EXIT_CODE)
 
     # ─── Peer watch ───────────────────────────────────────────────────────
@@ -231,6 +232,8 @@ class CellRunner:
                 self._log(event="quarantine",
                           reason=f"{len(self._failures)} apoptoses in "
                                  f"{self.QUARANTINE_WINDOW}s")
+                emit_signal("quarantine", target=self.target,
+                            count=len(self._failures))
                 return APOPTOSIS_EXIT_CODE
 
             i = min(attempt, len(self.BACKOFF_SCHEDULE) - 1)

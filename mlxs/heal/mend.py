@@ -157,7 +157,21 @@ class MendCell(Cell):
         return self.workspace.exists() and self.workspace.is_dir()
 
     def work(self) -> None:
+        # Cytokine wake: if peers have apoptosed twice in 60s, force a run
+        # even if no failure tail is visible yet.
+        try:
+            from mlxs.cell import read_signals
+            recent = read_signals(since=time.time() - 60.0,
+                                   kinds=("apoptosis", "quarantine"))
+        except Exception:  # noqa: BLE001
+            recent = []
+        cytokine_alarm = len(recent) >= 2
+
         tail, sig = recent_failure()
+        if cytokine_alarm and not sig:
+            sig = f"cytokine-cluster:{len(recent)}-events-in-60s"
+            tail = ("(no failure tail yet — woken by cytokine cluster)\n"
+                    + json.dumps(recent[-3:], indent=2))
         if not sig:
             return
 
@@ -196,6 +210,14 @@ class MendCell(Cell):
                 "losses": 0,
                 "discovered_at": time.time(),
             })
+        else:
+            # Godel residue: log what we couldn't fix.
+            try:
+                from mlxs.residue import log_residue
+                log_residue(sig, outcome="llama_no_fix",
+                            raw_tail=summary, attempts=[{"by": "mend.llama"}])
+            except Exception:  # noqa: BLE001
+                pass
 
         # Layer 2: opportunistically check whether the diagnoser itself
         # should self-rewrite. Cooldown prevents thrash.

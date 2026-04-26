@@ -15553,6 +15553,18 @@ def _cmd_genome(argv: list[str]) -> int:
     return _genome_main(argv)
 
 
+def _cmd_preflight(argv: list[str]) -> int:
+    """Probe model artifacts for common failure classes before load."""
+    from mlxs.preflight import main as _pf_main
+    return _pf_main(argv)
+
+
+def _cmd_residue(argv: list[str]) -> int:
+    """Track the bugs mlxs cannot yet self-fix; review and propose capabilities."""
+    from mlxs.residue import main as _res_main
+    return _res_main(argv)
+
+
 def _cmd_cells(argv: list[str]) -> int:
     """Show the cell mesh, or run a Cell with apoptosis-aware restart.
 
@@ -15683,6 +15695,8 @@ _COMMANDS = {
     "genome":         _cmd_genome,       # heritable state: export/import/roll/list
     "cells":          _cmd_cells,        # show the cell mesh — last beat per cell
     "peers":          _cmd_cells,        # alias
+    "preflight":      _cmd_preflight,    # probe model artifacts before load
+    "residue":        _cmd_residue,      # the Godel residue tracker
 }
 
 
