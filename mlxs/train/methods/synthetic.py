@@ -382,6 +382,10 @@ class SyntheticMethod(Method):
                 n_applied += 1
 
         mx.eval(session.model.parameters())
+        # NOTE: granularity="vector" currently degrades to layer (per-layer
+        # firing has only one scalar per layer). We make this EXPLICIT so
+        # the bandit knows the arm it pulled wasn't really vector.
+        degraded = (gran == "vector")
         return {
             "applied": True,
             "skipped_reason": None,
@@ -394,6 +398,10 @@ class SyntheticMethod(Method):
                 "n_layers_targeted": len(target_layers),
                 "raw_max": float(np.max(np.abs(raw))),
                 "transformed_max": float(np.max(np.abs(transformed))),
+                **({"degraded_to": "layer",
+                    "degraded_reason": "v0 sources produce per-layer signal only — "
+                                       "true vector granularity needs per-head firing wired in"}
+                   if degraded else {}),
             },
         }
 

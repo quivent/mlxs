@@ -162,6 +162,47 @@ def _cmd_train_propagate_grid(argv: list[str]) -> int:
     results.sort(key=lambda r: -r["total_delta"])
     top = results[: args.top]
 
+    # ── Auto-record findings into the mind ───────────────────────────────
+    # The system records its own empirical findings — that's the whole point.
+    try:
+        from . import mind as M
+        # Top stable variant
+        finite = [r for r in results
+                  if r["applied"] and r["total_delta"] != float("inf")
+                  and r["total_delta"] != 0.0]
+        if finite:
+            best = finite[0]
+            M.observe.pattern(
+                kind="propagate_grid_winner",
+                target=None, method="propagate",
+                description=(
+                    f"propagate-grid (lr={args.lr}, prompt={args.prompt!r}): "
+                    f"top stable variant is "
+                    f"granularity={best['granularity']}/source={best['source']}/"
+                    f"apply_mode={best['apply_mode']}, |Δ|={best['total_delta']:.3e}"
+                ),
+                confidence=0.7,
+                n_observations=len(results),
+            )
+        # Unstable subspace
+        unstable = [r for r in results if r["total_delta"] == float("inf")]
+        if unstable:
+            patterns = sorted({(r["granularity"], r["source"], r["apply_mode"])
+                              for r in unstable})
+            M.observe.pattern(
+                kind="propagate_grid_unstable",
+                target=None, method="propagate",
+                description=(
+                    f"propagate-grid (lr={args.lr}): {len(unstable)} variant(s) "
+                    f"produced |Δ|=∞ — instability points: "
+                    f"{', '.join(f'{g}/{s}/{m}' for g, s, m in patterns[:6])}"
+                ),
+                confidence=1.0,
+                n_observations=len(unstable),
+            )
+    except Exception:
+        pass  # never let auto-recording break the user-facing output
+
     print()
     print(_bold(_yellow("RESULTS  (sorted by |Δ|)")))
     print(f"  {'granularity':12s}  {'src':3s}  {'apply_mode':14s}  {'|Δ|':>10s}  status")

@@ -173,6 +173,59 @@ class MindAPITests(unittest.TestCase):
         self.assertGreaterEqual(len(s.get("top_methods", [])), 1)
         self.assertEqual(s["top_methods"][0]["method"], "wave")
 
+    def test_imprint_pathway_links_reflections_to_session(self) -> None:
+        """Imprint a session via observe.* fluent API; reflections must link to it."""
+        sid = "imprint-test"
+        self.M.observe.session_start(
+            session_id=sid, role="hofstadter", target="mlxs.train",
+            target_kind="self", model_alias="claude-opus-4-7",
+            model_repo="test", methods=["build", "test"],
+        )
+        self.M.observe.turn(
+            session_id=sid, turn_idx=1, target="mlxs.train",
+            method="build:test", hp={"commit": "abc1234"},
+            total_delta=0.0, metacog_n=0, shift=None, reward=None,
+            action="kept", skipped_reason=None,
+        )
+        self.M.observe.reflection(text="The fifth Hofstadter says hello.",
+                                  session_id=sid)
+        self.M.observe.session_end(
+            session_id=sid, n_turns=1, n_kept=1, n_undone=0, n_skipped=0,
+            last_shift=None,
+        )
+        from mlxs.train import db
+        with db.connect() as c:
+            s = c.execute("SELECT id FROM sessions WHERE id=?", (sid,)).fetchone()
+            self.assertIsNotNone(s)
+            t = c.execute("SELECT method FROM turns WHERE session_id=?",
+                          (sid,)).fetchall()
+            self.assertEqual(len(t), 1)
+            r = c.execute("SELECT text FROM reflections WHERE session_id=?",
+                          (sid,)).fetchall()
+            self.assertEqual(len(r), 1)
+            self.assertIn("Hofstadter", r[0]["text"])
+
+    def test_null_reward_does_not_drop_turn(self) -> None:
+        """Earlier bug: float(None) on reward swallowed the row silently."""
+        sid = "null-reward-test"
+        self.M.observe.session_start(
+            session_id=sid, role="test", target=None, target_kind=None,
+            model_alias="x", model_repo="y", methods=[],
+        )
+        self.M.observe.turn(
+            session_id=sid, turn_idx=1, target="t",
+            method="anything", hp={}, total_delta=0.0,
+            metacog_n=0, shift=None, reward=None,
+            action="kept", skipped_reason=None,
+        )
+        from mlxs.train import db
+        with db.connect() as c:
+            n = c.execute(
+                "SELECT COUNT(*) AS n FROM turns WHERE session_id=?",
+                (sid,)
+            ).fetchone()["n"]
+        self.assertEqual(n, 1)
+
 
 # ─── CLI ──────────────────────────────────────────────────────────────────
 

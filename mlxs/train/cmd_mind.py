@@ -104,7 +104,13 @@ def _cmd_train_mind(argv: list[str]) -> int:
     ap.add_argument("--schema", action="store_true",
                     help="Print the DDL and exit")
     ap.add_argument("--query", default=None,
-                    help="Run a raw SQL query against the DB (READ-ONLY recommended)")
+                    help="Run a raw SQL query against the DB (READ-ONLY by default)")
+    ap.add_argument("--unsafe", action="store_true",
+                    help="Allow DROP/DELETE/UPDATE/INSERT/ALTER in --query")
+    ap.add_argument("--search", default=None,
+                    help="Substring search across patterns + reflections")
+    ap.add_argument("--backup", action="store_true",
+                    help="Force-create a backup snapshot of the mind DB")
     ap.add_argument("--best", default=None,
                     help="Show best method for the given target")
     ap.add_argument("--history", nargs="?", const="*",
@@ -135,7 +141,54 @@ def _cmd_train_mind(argv: list[str]) -> int:
         print(db.schema_text())
         return 0
 
+    if args.backup:
+        path = db.maybe_backup(force=True)
+        if path:
+            print(_green(f"  backup → {path}"))
+        else:
+            print(_yellow("  no backup written (no DB yet?)"))
+        return 0
+
+    if args.search is not None:
+        like = f"%{args.search}%"
+        with db.connect() as c:
+            rows_p = c.execute(
+                "SELECT 'pattern' AS kind, kind AS sub, target, method, description AS text, "
+                "discovered_at AS ts FROM patterns WHERE description LIKE ?",
+                (like,),
+            ).fetchall()
+            rows_r = c.execute(
+                "SELECT 'reflection' AS kind, '' AS sub, '' AS target, '' AS method, "
+                "text, ts FROM reflections WHERE text LIKE ?",
+                (like,),
+            ).fetchall()
+        all_rows = list(rows_p) + list(rows_r)
+        if not all_rows:
+            print(_dim(f"  no matches for {args.search!r}"))
+            return 0
+        for r in sorted(all_rows, key=lambda r: r["ts"], reverse=True):
+            head = (_magenta(f"[{r['kind']}/{r['sub']}]") if r['kind'] == 'pattern'
+                    else _cyan(f"[{r['kind']}]"))
+            text = r["text"]
+            if len(text) > 200:
+                text = text[:200] + "…"
+            print(f"  {head}  {text}")
+            if r['kind'] == 'pattern':
+                print(_dim(f"    target={r['target']} method={r['method']}"))
+        return 0
+
     if args.query:
+        import re as _re
+        DANGEROUS = _re.compile(
+            r"\b(DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|CREATE|REPLACE)\b",
+            _re.IGNORECASE,
+        )
+        if DANGEROUS.search(args.query) and not args.unsafe:
+            print(_red("dangerous SQL detected (DROP/DELETE/UPDATE/INSERT/ALTER/...)"),
+                  file=sys.stderr)
+            print(_dim("  pass --unsafe to opt in. read-only queries are unaffected."),
+                  file=sys.stderr)
+            return 1
         try:
             with db.connect() as c:
                 rows = c.execute(args.query).fetchall()

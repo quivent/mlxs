@@ -320,6 +320,10 @@ def _ensure_user_db() -> Path:
             conn.close()
         except Exception:
             pass
+        try:
+            maybe_backup()  # throttled — one per hour by default
+        except Exception:
+            pass
         return p
     seed = seed_path()
     if seed.exists():
@@ -375,6 +379,47 @@ def is_initialized() -> bool:
             return r is not None
     except Exception:
         return False
+
+
+# ─── Backup ──────────────────────────────────────────────────────────────
+
+_BACKUP_INTERVAL_SECS = 3600.0   # one auto-backup at most every hour
+
+
+def maybe_backup(*, force: bool = False) -> Path | None:
+    """Snapshot mind.db → mind_backups/mind.db.bak.<timestamp>.
+
+    Cheap insurance against SQLite corruption mid-write. Throttled to
+    one backup per hour unless `force=True`. Keeps the 5 most recent.
+    """
+    p = db_path()
+    if not p.exists():
+        return None
+    backup_dir = p.parent / "mind_backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    if not force:
+        existing = sorted(backup_dir.glob("mind.db.bak.*"))
+        if existing:
+            try:
+                last = existing[-1].stat().st_mtime
+                if (time.time() - last) < _BACKUP_INTERVAL_SECS:
+                    return None
+            except OSError:
+                pass
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+    target = backup_dir / f"mind.db.bak.{stamp}"
+    try:
+        shutil.copy2(p, target)
+    except OSError:
+        return None
+    # Prune to the 5 most recent
+    existing = sorted(backup_dir.glob("mind.db.bak.*"))
+    for stale in existing[:-5]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    return target
 
 
 # ─── Bundle / seed helpers ────────────────────────────────────────────────

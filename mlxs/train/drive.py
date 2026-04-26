@@ -122,6 +122,21 @@ def validate_argv(argv: list[str], *, allow_mutate: bool) -> tuple[bool, str]:
 
 # ─── Llama-via-OpenAI-compatible chat ─────────────────────────────────────
 
+def can_reach(server_url: str, *, timeout: float = 3.0) -> tuple[bool, str]:
+    """Quick HEAD/GET to /v1/models — returns (reachable, reason)."""
+    url = server_url.rstrip("/") + "/v1/models"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return True, f"HTTP {r.status}, server responded"
+    except urllib.error.HTTPError as e:
+        # 4xx/5xx still means a server is there
+        return True, f"HTTP {e.code} (server reachable)"
+    except urllib.error.URLError as e:
+        return False, f"unreachable: {e.reason}"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
 def _llama_chat(server_url: str, system: str, history: list[dict],
                 *, model: str, temperature: float, max_tokens: int) -> str:
     body = json.dumps({
@@ -178,11 +193,29 @@ def _cmd_train_drive(argv: list[str]) -> int:
                          "(default: read-only)")
     ap.add_argument("--prompt", default=None,
                     help="Initial user prompt — overrides the default 'inspect the system'")
+    ap.add_argument("--can-reach", action="store_true",
+                    help="Pre-flight: just check whether --server is reachable, then exit")
     args = ap.parse_args(argv)
 
     if args.help:
         _print_help()
         return 0
+
+    if args.can_reach:
+        ok, reason = can_reach(args.server)
+        marker = _green("✓") if ok else _red("✗")
+        print(f"  {marker} {args.server}  {_dim(reason)}")
+        return 0 if ok else 1
+
+    # Pre-flight before launching the agent loop
+    ok, reason = can_reach(args.server)
+    if not ok:
+        print(_red(f"[drive] server unreachable: {reason}"), file=sys.stderr)
+        print(_dim(f"  pre-flight only: `mlx train drive --can-reach --server {args.server}`"),
+              file=sys.stderr)
+        print(_dim(f"  start one first:    `mlx serve llama-tiny`"),
+              file=sys.stderr)
+        return 1
 
     available = _READ_ONLY | (_MUTATING if args.allow_mutate else set())
     available_lines = "\n".join(f"  - mlx train {s}" for s in sorted(available))

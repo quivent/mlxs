@@ -112,7 +112,7 @@ def render_help() -> str:
     lines: list[str] = []
     lines.append(render_banner())
     lines.append("")
-    lines.append(_bold(_yellow("usage")))
+    lines.append(_bold(_yellow("Usage")))
     lines.append("  mlx train <subcommand> [flags]    — run any of the below")
     lines.append("  mlx train help                    — this screen")
     lines.append("  mlx train test                    — verify the suite (0.2s)")

@@ -286,13 +286,16 @@ def run_session(cfg: AutoConfig) -> dict:
                            max_tokens=cfg.max_tokens, temperature=cfg.temperature)
             base_responses.append(t)
 
-    # Heartbeat — keeps `mlx train aware` honest about what we're doing
+    # Heartbeat — keeps `mlx train aware` honest about what we're doing.
+    # Wrapped in try/finally below so KeyboardInterrupt doesn't leave a
+    # status="running" heartbeat orphaned.
     hb = awareness.Heartbeat(
         session_id=session_id, role="auto", model=cfg.model_alias,
         current={"target": cfg.target, "target_kind": cfg.target_kind, "turn": 0},
     )
     hb.write()
     last_hb_ts = time.time()
+    interrupted = False
 
     # Persistent mind — every event lands as a structured row.
     M.observe.session_start(
@@ -312,7 +315,8 @@ def run_session(cfg: AutoConfig) -> dict:
     actions = {"kept": 0, "undo": 0, "skipped": 0}
     last_shift: float | None = None
 
-    for t_i in range(1, cfg.turns + 1):
+    try:
+      for t_i in range(1, cfg.turns + 1):
         prompt = prompts[(t_i - 1) % len(prompts)]
         method_name = bandit.pick()
         method = get_method(method_name)
@@ -445,15 +449,32 @@ def run_session(cfg: AutoConfig) -> dict:
             hb.write()
             last_hb_ts = now
 
-    hb.update(current={"turn": cfg.turns, "target": cfg.target})
-    hb.complete("completed")
-    M.observe.session_end(
-        session_id=session_id, n_turns=cfg.turns,
-        n_kept=actions["kept"], n_undone=actions["undo"],
-        n_skipped=actions["skipped"], last_shift=last_shift,
-    )
-    M.reflect_method_winners()
-    save_lora(model, run_dir / "adapter.safetensors")
+    except KeyboardInterrupt:
+        print(_yellow("\n  ⚠ interrupted by user — heartbeat marked, partial state saved"))
+        interrupted = True
+    finally:
+        if interrupted:
+            hb.update(current={"target": cfg.target})
+            hb.complete("interrupted")
+            M.observe.session_end(
+                session_id=session_id, n_turns=actions["kept"] + actions["undo"] + actions["skipped"],
+                n_kept=actions["kept"], n_undone=actions["undo"],
+                n_skipped=actions["skipped"], last_shift=last_shift,
+            )
+        else:
+            hb.update(current={"turn": cfg.turns, "target": cfg.target})
+            hb.complete("completed")
+            M.observe.session_end(
+                session_id=session_id, n_turns=cfg.turns,
+                n_kept=actions["kept"], n_undone=actions["undo"],
+                n_skipped=actions["skipped"], last_shift=last_shift,
+            )
+            M.reflect_method_winners()
+        # Always save the adapter — partial training is still training
+        try:
+            save_lora(model, run_dir / "adapter.safetensors")
+        except Exception:
+            pass
 
     # Session summary
     means = [(a, s.mean, s.n) for a, s in bandit.snapshot().items() if s.n > 0]
@@ -534,6 +555,10 @@ def _cmd_train_auto(argv: list[str]) -> int:
                     choices=("bigram", "marker", "embedding", "composite"),
                     help="Eval signal (default: bigram). embedding/composite "
                          "use the same model as embedder.")
+    ap.add_argument("--hp", action="append", default=[],
+                    help="--hp k=v (repeatable). Applied to every method in the "
+                         "pool that has key k in its defaults. e.g. "
+                         "--hp apply_mode=relative --hp lr=1e-5")
 
     ap.add_argument("--learnings", action="store_true",
                     help="Print accumulated learnings.md and exit")
@@ -589,6 +614,26 @@ def _cmd_train_auto(argv: list[str]) -> int:
         max_tokens=args.max_tokens, temperature=args.temp,
         eval_mode=args.eval_mode,
     )
+
+    # --hp k=v overrides: applied to every method in the pool that has key k.
+    # We mutate the registered method instances directly because they're
+    # singletons in this process and the bandit pulls them by name.
+    if args.hp:
+        from .methods import get_method
+        from .repl import _cast as _hp_cast
+        for hp_str in args.hp:
+            if "=" not in hp_str:
+                print(_yellow(f"  ignoring --hp {hp_str!r}: expected k=v"))
+                continue
+            k, _, v = hp_str.partition("=")
+            cast_v = _hp_cast(v)
+            n_applied = 0
+            for method_name in pool:
+                m = get_method(method_name)
+                if k in m.hp:
+                    m.hp[k] = cast_v
+                    n_applied += 1
+            print(_dim(f"  hp: {k}={cast_v} applied to {n_applied}/{len(pool)} methods"))
 
     summary = run_session(cfg)
     return 0 if "error" not in summary else 1

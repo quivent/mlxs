@@ -67,6 +67,74 @@ orchestrate, observe, and teach.
 """
 
 
+_PLAYBOOK = """\
+## Playbook — concrete sequences
+
+### "I'm new. What do I do?"
+
+```bash
+mlx train s              # see the machine, the registry, the existing state
+mlx train m              # see what the system has already learned
+mlx train ts             # commands tree
+mlx train dx             # this manual
+```
+
+### "I want to train one mind on the smallest model"
+
+```bash
+mlx train aware --can-load llama-tiny             # pre-flight memory
+mlx train au --mind douglas_hofstadter --turns 10 --model llama-tiny
+mlx train m --best douglas_hofstadter             # what worked
+mlx train tm --target douglas_hofstadter          # let the system tutor you
+```
+
+### "The methods are unstable — find a working point"
+
+```bash
+mlx train pg --lr 1e-5 --top 12                   # propagate-grid finds the stable subspace
+mlx train m --search propagate                    # confirm the system recorded it
+mlx train au --methods propagate --hp granularity=connectivity --hp source=v --hp apply_mode=weight_aligned
+```
+
+### "I want Llama to drive"
+
+```bash
+mlx serve llama-tiny &                             # start a server
+mlx train d --can-reach                            # confirm reachable
+mlx train d --max-steps 6                          # hand Llama the keys (read-only)
+mlx train d --allow-mutate --max-steps 12          # let Llama train too
+```
+
+### "I want to ship the system pre-loaded with what it learned"
+
+```bash
+mlx train au --mind douglas_hofstadter --turns 50  # accumulate experience
+mlx train m --bundle                               # snapshot the mind into a seed
+                                                   # (lands at <package>/mind.seed.db)
+# next compile/build picks it up; first launch in the binary copies it to
+# ~/.mlx/train/mind.db
+```
+
+### "Things broke. What's running, what's stale?"
+
+```bash
+mlx train aware                                    # active sessions, memory, hardware
+mlx train aware --processes                        # mlx-related procs
+mlx train aware --ports                             # who's listening (◉ managed / ○ unknown)
+mlx train aware --cleanup                           # remove stale heartbeats
+```
+
+### "I want to know what was tried, what worked, what regressed"
+
+```bash
+mlx train m --history                               # every session
+mlx train m --best <target>                         # ranked by mean reward
+mlx train m --patterns                              # discovered patterns
+mlx train m --search <substring>                    # full-text in patterns + reflections
+```
+"""
+
+
 _DATA_FLOW = """\
 ## Data flow — where everything lands
 
@@ -169,6 +237,7 @@ def render_docs() -> str:
                  "trains on to BE this CLI).")
     parts.append("")
     parts.append(_QUICKSTART)
+    parts.append(_PLAYBOOK)
     parts.append(_ARCHITECTURE)
     parts.append(_DATA_FLOW)
     parts.append(_command_reference())
