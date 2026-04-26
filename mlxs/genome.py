@@ -27,6 +27,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -95,6 +96,185 @@ def _append_lineage(entry: dict) -> None:
             f.write(json.dumps(entry) + "\n")
     except OSError:
         pass
+
+
+# ─── Distillation (Llama-driven generation rollover) ─────────────────────
+
+_DISTILL_SYSTEM = """\
+You are distilling operational knowledge for the next generation of mlxs's
+self-healing system. Your output replaces the recipe library and adds one
+new context block. Be ruthless: the goal is *more capability per token*,
+not more entries.
+
+INPUTS will be provided as two blocks:
+  <recipes>...</recipes>      current recipe library (JSONL with sig/fix/wins/losses)
+  <history>...</history>      recent operational outcomes from the mind
+
+YOUR REPLY MUST CONTAIN exactly two blocks:
+
+  <new-recipes>
+  {valid JSONL, one object per line, fields: sig, fix, wins, losses}
+  ...
+  </new-recipes>
+
+  <lessons>
+  # Lessons from generation N
+  Markdown body. Cover:
+    - Which bug classes are recurrent and now have reliable recipes
+    - Which classes still resist diagnosis (Godel residue)
+    - Any new framings that would help a future Llama session diagnose faster
+  Keep it under ~500 tokens.
+  </lessons>
+
+Rules:
+  - Consolidate near-duplicates into a single entry whose `sig` regex covers both.
+  - Drop entries with high losses and zero wins (they didn't work).
+  - Preserve wins and losses counters when carrying forward an entry.
+  - When unsure, keep the entry rather than drop it; selection happens
+    over time, not in one distillation pass.
+"""
+
+
+_TAG_NEW_RECIPES = re.compile(r"<new-recipes>(.*?)</new-recipes>", re.S | re.I)
+_TAG_LESSONS = re.compile(r"<lessons>(.*?)</lessons>", re.S | re.I)
+
+
+def _gather_history_summary(limit: int = 80) -> str:
+    """Pull recent operational rows from the mind, as a compact text block."""
+    try:
+        from mlxs.train import mind as M
+        from mlxs.train import db as D
+    except Exception as e:  # noqa: BLE001
+        return f"(mind unavailable: {type(e).__name__}: {e})"
+
+    rows: list[str] = []
+    try:
+        with D.connect() as c:
+            cur = c.execute(
+                "SELECT ts, role, target, method, reward, hp "
+                "FROM turns "
+                "WHERE method LIKE 'code:%' OR method LIKE 'arch:%' "
+                "    OR method LIKE 'mend:%' OR method LIKE 'heal:%' "
+                "ORDER BY ts DESC LIMIT ?", (limit,))
+            for ts, role, target, method, reward, hp in cur.fetchall():
+                rows.append(f"{ts}  {role}/{method}  reward={reward}  "
+                             f"target={target}  hp={hp[:80] if hp else ''}")
+    except Exception as e:  # noqa: BLE001
+        rows.append(f"(query failed: {type(e).__name__}: {e})")
+    return "\n".join(rows) if rows else "(no recent operational rows)"
+
+
+def _read_recipes_text() -> str:
+    if not RECIPES_PATH.exists():
+        return ""
+    try:
+        return RECIPES_PATH.read_text()
+    except OSError:
+        return ""
+
+
+def distill_via_llama(server: str = "http://127.0.0.1:8081",
+                      *, model: str = "default",
+                      max_tokens: int = 4096) -> dict[str, Any]:
+    """Run one distillation pass; return {'recipes': str, 'lessons': str}.
+
+    Raises if the server is unreachable.
+    """
+    from mlxs.train.drive import can_reach, _llama_chat
+
+    ok, reason = can_reach(server)
+    if not ok:
+        raise RuntimeError(f"server unreachable for distillation: {reason}")
+
+    recipes_text = _read_recipes_text()
+    history_text = _gather_history_summary()
+
+    user_msg = (
+        "<recipes>\n" + recipes_text + "\n</recipes>\n\n"
+        "<history>\n" + history_text + "\n</history>"
+    )
+    history = [{"role": "user", "content": user_msg}]
+    reply = _llama_chat(server, _DISTILL_SYSTEM, history,
+                        model=model, temperature=0.3, max_tokens=max_tokens)
+
+    m_r = _TAG_NEW_RECIPES.search(reply)
+    m_l = _TAG_LESSONS.search(reply)
+    return {
+        "recipes": (m_r.group(1).strip() if m_r else ""),
+        "lessons": (m_l.group(1).strip() if m_l else ""),
+        "raw": reply,
+    }
+
+
+def roll_distilled(server: str = "http://127.0.0.1:8081", *,
+                    model: str = "default",
+                    label: str | None = None,
+                    out_dir: Path | None = None) -> Path:
+    """Distill current state via Llama, write the new recipes + a lessons
+    context, then export a new genome whose parent is the current head.
+    """
+    out_dir = out_dir or GENOME_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    distillation = distill_via_llama(server, model=model)
+    new_recipes = distillation.get("recipes") or ""
+    lessons = distillation.get("lessons") or ""
+
+    # Validate the recipes block: each non-empty line must parse as JSON.
+    valid_lines: list[str] = []
+    for line in new_recipes.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            json.loads(line)
+            valid_lines.append(line)
+        except json.JSONDecodeError:
+            continue
+
+    # Replace the recipe library *only if* distillation produced ≥1 valid line.
+    # Otherwise this generation is a no-op (still recorded in lineage).
+    if valid_lines:
+        if RECIPES_PATH.exists():
+            backup = RECIPES_PATH.with_suffix(
+                f".jsonl.before-{_now_iso()}.bak")
+            shutil.copy2(RECIPES_PATH, backup)
+        RECIPES_PATH.write_text("\n".join(valid_lines) + "\n")
+
+    # Write the lessons context — into in-tree contexts/, named by lineage.
+    if lessons:
+        parent_lineage = _read_lineage()
+        gen_n = sum(1 for e in parent_lineage if e.get("kind") == "distill") + 1
+        ctx_name = f"lessons-gen-{gen_n}.md"
+        ctx_path = _IN_TREE_CONTEXTS / ctx_name
+        body = (
+            f"---\nname: lessons-gen-{gen_n}\n"
+            f"title: \"Lessons — generation {gen_n}\"\n"
+            f"source: contexts/{ctx_name} (in-tree at mlxs/mlxs/contexts/)\n"
+            f"description: \"Llama-distilled operational lessons from "
+            f"prior generation. Auto-generated; treat as a window onto a "
+            f"prior epoch.\"\ntags: [\"mlxs\", \"lessons\", "
+            f"\"distilled\", \"gen-{gen_n}\"]\n---\n"
+        ) + lessons + "\n"
+        ctx_path.write_text(body)
+
+    # Export the new genome with a distill label.
+    out = export_genome(out_dir=out_dir,
+                         label=label or f"distill-{_now_iso()}")
+
+    # Re-tag the just-written lineage entry as kind=distill.
+    if LINEAGE_PATH.exists():
+        try:
+            entries = _read_lineage()
+            if entries and entries[-1].get("path") == str(out):
+                entries[-1]["kind"] = "distill"
+                entries[-1]["distill_recipes"] = len(valid_lines)
+                entries[-1]["distill_lessons_chars"] = len(lessons)
+                LINEAGE_PATH.write_text(
+                    "\n".join(json.dumps(e) for e in entries) + "\n")
+        except (OSError, json.JSONDecodeError):
+            pass
+    return out
 
 
 # ─── Export ───────────────────────────────────────────────────────────────
@@ -365,6 +545,12 @@ def main(argv: list[str] | None = None) -> int:
     p_roll = sub.add_parser("roll",
                             help="Snapshot current state as a new generation (export with date label)")
     p_roll.add_argument("--label", default=None)
+    p_roll.add_argument("--distill", action="store_true",
+                        help="Llama-distill recent state into a sharpened "
+                             "recipe library + new lessons context, then export")
+    p_roll.add_argument("--server", default="http://127.0.0.1:8081",
+                        help="Llama server URL (only used with --distill)")
+    p_roll.add_argument("--model", default="default")
 
     p_import = sub.add_parser("import",
                               help="Additive merge from a genome (recipes deduped, contexts no-overwrite)")
@@ -389,6 +575,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "roll":
+        if getattr(args, "distill", False):
+            try:
+                out = roll_distilled(server=args.server, model=args.model,
+                                      label=args.label)
+            except RuntimeError as e:
+                print(f"distill failed: {e}", file=sys.stderr)
+                print("hint: start a server with `mlx serve llama` first",
+                      file=sys.stderr)
+                return 1
+            print(f"rolled distilled generation → {out}")
+            return 0
         label = args.label or f"gen-{_now_iso()}"
         out = export_genome(label=label)
         print(f"rolled new generation → {out}  ({label})")

@@ -27,6 +27,12 @@ LOG_DIR = Path.home() / ".mlx" / "logs"
 SHUTDOWN_LOG = LOG_DIR / "shutdown.jsonl"
 SERVE_LOG_GLOB = "serve-*.log"
 
+# Self-rewriter (Layer 2) state
+_META_STATE_PATH = Path.home() / ".mlx" / "cells" / "_mend_meta.json"
+_REGRESSION_WINDOW = 10        # look at last N outcomes
+_REGRESSION_THRESHOLD = 0.4    # win ratio below this → trigger meta-mend
+_META_COOLDOWN_S = 24 * 3600   # at most one meta-mend per day
+
 _MAX_TAIL = 8000
 _TRAIN_CODE_TIMEOUT_S = 900
 _COOLDOWN_S = 300.0
@@ -191,6 +197,12 @@ class MendCell(Cell):
                 "discovered_at": time.time(),
             })
 
+        # Layer 2: opportunistically check whether the diagnoser itself
+        # should self-rewrite. Cooldown prevents thrash.
+        meta_outcome = maybe_run_meta_mend()
+        if meta_outcome is not None:
+            self.heartbeat(event="meta_mend", **meta_outcome)
+
     @staticmethod
     def _record_outcome(rec: dict, success: bool) -> None:
         rec_copy = dict(rec)
@@ -198,6 +210,116 @@ class MendCell(Cell):
         rec_copy["losses"] = int(rec.get("losses", 0)) + (0 if success else 1)
         rec_copy["last_seen"] = time.time()
         _append_recipe(rec_copy)
+
+
+# ─── Layer 2 — the self-rewriter ──────────────────────────────────────────
+# When mend's PASS/FAIL ratio over a rolling window degrades below threshold,
+# dispatch `mlx train code` against mend.py itself with a self-improvement
+# prompt. Auto-revert is the seatbelt.
+
+def _read_meta_state() -> dict:
+    if not _META_STATE_PATH.exists():
+        return {"last_meta_run_at": 0.0}
+    try:
+        return json.loads(_META_STATE_PATH.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {"last_meta_run_at": 0.0}
+
+
+def _write_meta_state(state: dict) -> None:
+    _META_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _META_STATE_PATH.write_text(json.dumps(state))
+    except OSError:
+        pass
+
+
+def _recent_recipe_outcomes(window: int = _REGRESSION_WINDOW) -> tuple[int, int]:
+    """Return (wins, losses) summed across the last `window` recipe entries.
+
+    The recipe library is append-only — newer rows for the same sig
+    overwrite older counts on read. We're approximating "recent activity"
+    by tailing the file.
+    """
+    if not RECIPES_PATH.exists():
+        return 0, 0
+    try:
+        lines = RECIPES_PATH.read_text().splitlines()
+    except OSError:
+        return 0, 0
+    wins = losses = 0
+    for line in lines[-window:]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if r.get("seeded"):
+            continue
+        wins += int(r.get("wins", 0))
+        losses += int(r.get("losses", 0))
+    return wins, losses
+
+
+def _detect_regression() -> tuple[bool, str]:
+    wins, losses = _recent_recipe_outcomes()
+    total = wins + losses
+    if total < 4:
+        return False, f"insufficient samples ({total})"
+    ratio = wins / total
+    if ratio < _REGRESSION_THRESHOLD:
+        return True, f"win_ratio={ratio:.2f} ({wins}/{total}) < {_REGRESSION_THRESHOLD}"
+    return False, f"win_ratio={ratio:.2f} ({wins}/{total}) ok"
+
+
+def _mlxs_source_root() -> Path:
+    """Find the mlxs source root (the directory containing the package).
+
+    The editable install means `mlxs/__init__.py` exists at a known
+    location; its parent is the repo root.
+    """
+    here = Path(__file__).resolve()
+    # mend.py → heal/ → mlxs/ → repo root
+    return here.parent.parent.parent
+
+
+def trigger_meta_mend(reason: str) -> tuple[bool, str]:
+    """Dispatch a train-code session against mend.py itself.
+
+    Returns (success, summary_tail).
+    """
+    repo = _mlxs_source_root()
+    prompt = (
+        "Your own diagnostic logic in mlxs/heal/mend.py is regressing "
+        f"({reason}). Read the file, read the recipe library at "
+        "~/.mlx/heal-recipes.jsonl, read recent mind logs for role='code' "
+        "or method='mend:%'. Diagnose what's failing. Improve mend.py — "
+        "tighten the failure-signature heuristics, add a recipe class "
+        "you've noticed recurring, or refactor a brittle path. Always "
+        "<test/> after a mutation; auto-revert will roll back broken "
+        "edits."
+    )
+    return dispatch_train_code(prompt, workspace=repo)
+
+
+def maybe_run_meta_mend() -> dict | None:
+    """If regression detected and cooldown elapsed, run a meta-mend pass."""
+    state = _read_meta_state()
+    last = float(state.get("last_meta_run_at", 0.0))
+    if (time.time() - last) < _META_COOLDOWN_S:
+        return None
+    regressed, reason = _detect_regression()
+    if not regressed:
+        return None
+    success, summary = trigger_meta_mend(reason)
+    state["last_meta_run_at"] = time.time()
+    state["last_reason"] = reason
+    state["last_success"] = success
+    _write_meta_state(state)
+    return {"reason": reason, "success": success,
+            "summary_tail": summary[-200:]}
 
 
 def _seed_recipes() -> int:
