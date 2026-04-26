@@ -30,6 +30,7 @@ from .mirror_descent import MirrorDescentMethod
 from .momentum_wave import MomentumWaveMethod
 from .replay_buffer import ReplayBufferMethod
 from .dpo_pair import DpoPairMethod
+from .propagate import PropagateMethod
 
 
 _METHODS: dict[str, Method] = {
@@ -40,8 +41,9 @@ _METHODS: dict[str, Method] = {
         MomentumWaveMethod(),
         ZoneTargetedMethod(),
         FiringThresholdMethod(),
-        HebbianKVMethod(),         # promoted: working
+        HebbianKVMethod(),
         ReplayBufferMethod(),
+        PropagateMethod(),         # multi-granularity catch-firing-map-back
         # Gradient-family
         GradientLoRAMethod(),
         MirrorDescentMethod(),
@@ -53,7 +55,7 @@ _METHODS: dict[str, Method] = {
         EchoAmplifyMethod(),
         ContrastPairMethod(),
         EntropyGateMethod(),
-        SocraticMarkerMethod(),    # promoted: working
+        SocraticMarkerMethod(),
     ]
 }
 
@@ -65,6 +67,7 @@ _ALIASES: dict[str, str] = {
     "zn":  "zone_targeted",
     "fr":  "firing_threshold",
     "rb":  "replay_buffer",
+    "pr":  "propagate",
     "gr":  "gradient_lora",
     "md":  "mirror_descent",
     "dpo": "dpo_pair",

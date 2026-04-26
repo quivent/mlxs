@@ -123,6 +123,9 @@ def _cmd_train_evaluate(argv: list[str]) -> int:
     ap.add_argument("--temp", type=float, default=0.6)
     ap.add_argument("--prompts", default=None,
                     help="Path to prompts file; default = built-in 6-probe battery")
+    ap.add_argument("--eval-mode", default="bigram",
+                    choices=("bigram", "marker", "embedding", "composite"),
+                    help="Scoring mode (default: bigram)")
     args = ap.parse_args(argv)
 
     if args.help:
@@ -147,7 +150,7 @@ def _cmd_train_evaluate(argv: list[str]) -> int:
               file=sys.stderr)
         return 1
     target_bg = _bigrams(target_text)
-    print(_dim(f"  target corpus: {len(target_bg)} bigrams"))
+    print(_dim(f"  target corpus: {len(target_bg)} bigrams · eval-mode: {args.eval_mode}"))
 
     if args.prompts:
         path = Path(args.prompts).expanduser()
@@ -181,8 +184,15 @@ def _cmd_train_evaluate(argv: list[str]) -> int:
                           max_tokens=args.max_tokens, temperature=args.temp)
         adapter_resp.append(text)
 
-    base_score = score_responses(base_resp, target_bg)
-    adapter_score = score_responses(adapter_resp, target_bg)
+    if args.eval_mode == "bigram":
+        base_score = score_responses(base_resp, target_bg)
+        adapter_score = score_responses(adapter_resp, target_bg)
+    else:
+        from .eval_modes import score_many
+        base_score = score_many(base_resp, target_text, mode=args.eval_mode,
+                                model=model, tokenizer=tokenizer)
+        adapter_score = score_many(adapter_resp, target_text, mode=args.eval_mode,
+                                   model=model, tokenizer=tokenizer)
     shift = adapter_score["mean"] - base_score["mean"]
 
     print()

@@ -169,6 +169,23 @@ def _causal_mask(seq_len: int, dtype) -> mx.array:
     return mask.astype(dtype) * -1e9
 
 
+def post_norm_residual_compat(model, input_ids) -> mx.array:
+    """Forward pass to the post-norm residual stream. Compatible alias used
+    by `eval_modes` so it doesn't have to know about manual_forward's
+    full signature (we only want the residual)."""
+    if not isinstance(input_ids, mx.array):
+        input_ids = mx.array(input_ids)
+    if input_ids.ndim == 1:
+        input_ids = input_ids[None]
+    h = model.model.embed_tokens(input_ids)
+    seq_len = h.shape[1]
+    mask = _causal_mask(seq_len, h.dtype)
+    for layer in model.model.layers:
+        h = layer(h, mask=mask, cache=None)
+    h = model.model.norm(h)
+    return h
+
+
 def encode_chat(tokenizer, *, system: str | None, prompt: str, response: str) -> list[int]:
     """Build (system?+user+assistant) tokens from a chat-template tokenizer."""
     msgs = []

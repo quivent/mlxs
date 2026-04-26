@@ -14,7 +14,7 @@ class ImportSmokeTests(unittest.TestCase):
             heads, converse, graph, shuffle,
             evaluate, merge, cycle, serve, watch,
             spec, diff, observatory, status,
-            auto, learnings,
+            auto, learnings, teach, eval_modes,
         )
 
     def test_all_methods_module(self) -> None:

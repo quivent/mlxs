@@ -119,6 +119,7 @@ class AutoConfig:
     max_tokens: int = 128
     temperature: float = 0.6
     reward_scale: float = 50.0  # shift × this is reward (clipped to [-1, 1])
+    eval_mode: str = "bigram"   # "bigram" | "marker" | "embedding" | "composite"
 
 
 @dataclass
@@ -170,23 +171,24 @@ def _resolve_target_corpus(cfg: AutoConfig) -> tuple[str | None, list[str]]:
 def _quick_eval_shift(model, tokenizer, target_corpus_text: str,
                       probes: list[str], temperature: float, max_tokens: int,
                       base_responses_cache: list[str] | None = None,
+                      mode: str = "bigram",
                       ) -> tuple[float, list[str]]:
     """Run probes through the (currently-LoRA'd) model + return shift vs base.
 
     base_responses are computed once at session start and cached.
     Returns (shift, current_responses).
     """
-    from .evaluate import _bigrams, score_responses
     from .inhabit import _gen
-    target_bg = _bigrams(target_corpus_text)
-    # Adapter (current state) responses
+    from .eval_modes import score_many
     cur: list[str] = []
     for p in probes:
         text, _, _ = _gen(model, tokenizer, p, system=None,
                           max_tokens=max_tokens, temperature=temperature)
         cur.append(text)
-    cur_score = score_responses(cur, target_bg)
-    base_score = score_responses(base_responses_cache or [], target_bg)
+    cur_score = score_many(cur, target_corpus_text, mode=mode,
+                           model=model, tokenizer=tokenizer)
+    base_score = score_many(base_responses_cache or [], target_corpus_text,
+                            mode=mode, model=model, tokenizer=tokenizer)
     shift = cur_score["mean"] - base_score["mean"]
     return shift, cur
 
@@ -343,6 +345,7 @@ def run_session(cfg: AutoConfig) -> dict:
                     model, tokenizer, target_corpus, prompts[:6],
                     cfg.temperature, cfg.max_tokens,
                     base_responses_cache=base_responses,
+                    mode=cfg.eval_mode,
                 )
                 last_shift = shift_now
             except Exception as e:
@@ -476,6 +479,10 @@ def _cmd_train_auto(argv: list[str]) -> int:
     ap.add_argument("--scale", type=float, default=20.0)
     ap.add_argument("--max-tokens", type=int, default=128)
     ap.add_argument("--temp", type=float, default=0.6)
+    ap.add_argument("--eval-mode", default="bigram",
+                    choices=("bigram", "marker", "embedding", "composite"),
+                    help="Eval signal (default: bigram). embedding/composite "
+                         "use the same model as embedder.")
 
     ap.add_argument("--learnings", action="store_true",
                     help="Print accumulated learnings.md and exit")
@@ -529,6 +536,7 @@ def _cmd_train_auto(argv: list[str]) -> int:
         model_alias=args.model, num_layers=args.num_layers,
         rank=args.rank, scale=args.scale,
         max_tokens=args.max_tokens, temperature=args.temp,
+        eval_mode=args.eval_mode,
     )
 
     summary = run_session(cfg)
