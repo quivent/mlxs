@@ -15565,6 +15565,12 @@ def _cmd_residue(argv: list[str]) -> int:
     return _res_main(argv)
 
 
+def _cmd_fleet(argv: list[str]) -> int:
+    """The 1000-redundancy lattice — 10 mlxs × 10 startup × 10 model variants."""
+    from mlxs.fleet import main as _fleet_main
+    return _fleet_main(argv)
+
+
 def _cmd_cells(argv: list[str]) -> int:
     """Show the cell mesh, or run a Cell with apoptosis-aware restart.
 
@@ -15697,6 +15703,7 @@ _COMMANDS = {
     "peers":          _cmd_cells,        # alias
     "preflight":      _cmd_preflight,    # probe model artifacts before load
     "residue":        _cmd_residue,      # the Godel residue tracker
+    "fleet":          _cmd_fleet,        # 1000-redundancy bringup lattice
 }
 
 
