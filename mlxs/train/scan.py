@@ -1,0 +1,427 @@
+"""mlx train scan — the laser scanner.
+
+One command, one output, one dashboard: WHAT IS OUT THERE on this
+machine, right now? Reads:
+
+  hardware            via awareness.hardware_state
+  memory              via awareness.memory_state
+  registry minds      ~/benchmarks/Work/brilliant_minds/minds/
+  projects            ~/.claude/db/projects.db
+  trained adapters    ~/.mlx/adapters/{minds,operators,cycles,merged,heads}/
+  datasets            ~/.mlx/datasets/
+  fused models        ~/.mlx/models/
+  HF cache            ~/.cache/huggingface/hub/
+  recent runs         ~/.mlx/train/{auto,minds,operators,cycles,heads}/
+  reports             ~/.mlx/train/{evaluate,choir,shuffle,converse,observatory}/
+  active sessions     awareness.list_active
+  listening ports     awareness.listening_ports (filtered to mlx-related)
+  mlx processes       awareness.mlx_processes
+
+Anomalies (low disk, unmanaged listeners, stale heartbeats, etc.) get
+called out at the bottom under "WORTH NOTICING".
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+from mlxs._color import (
+    bold as _bold, dim as _dim, cyan as _cyan, green as _green,
+    yellow as _yellow, red as _red, magenta as _magenta, blue as _blue,
+)
+from ._banner import SCHEMA_VERSION
+
+
+_HOME = Path.home()
+_REGISTRY_MINDS = _HOME / "benchmarks" / "Work" / "brilliant_minds" / "minds"
+_PROJECTS_DB = _HOME / ".claude" / "db" / "projects.db"
+_ADAPTERS = _HOME / ".mlx" / "adapters"
+_DATASETS = _HOME / ".mlx" / "datasets"
+_MODELS = _HOME / ".mlx" / "models"
+_TRAIN_ROOT = _HOME / ".mlx" / "train"
+_HF_CACHE = _HOME / ".cache" / "huggingface" / "hub"
+
+
+# ─── Helpers ──────────────────────────────────────────────────────────────
+
+def _human_bytes(n: int | None) -> str:
+    if n is None:
+        return "?"
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TiB"
+
+
+def _dir_size(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    try:
+        for p in path.rglob("*"):
+            if p.is_file():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _count_with_files(path: Path, name_filter: str | None = None) -> tuple[int, int]:
+    """Return (n_subdirs_with_at_least_one_match, total_bytes)."""
+    if not path.exists():
+        return 0, 0
+    n = 0
+    total = 0
+    for sub in path.iterdir():
+        if not sub.is_dir():
+            continue
+        if name_filter:
+            has = any(p.name == name_filter for p in sub.iterdir())
+        else:
+            has = any(sub.iterdir())
+        if has:
+            n += 1
+            total += _dir_size(sub)
+    return n, total
+
+
+# ─── Scanners ─────────────────────────────────────────────────────────────
+
+def scan_minds_registry() -> dict:
+    if not _REGISTRY_MINDS.exists():
+        return {"present": False, "n": 0}
+    n = 0
+    has_extras = 0
+    for d in _REGISTRY_MINDS.iterdir():
+        if d.is_dir() and (d / "IDENTITY.md").exists():
+            n += 1
+            extras = [p for p in d.iterdir()
+                      if p.is_file() and p.suffix == ".md" and p.name != "IDENTITY.md"]
+            if extras:
+                has_extras += 1
+    return {"present": True, "n": n, "with_extras": has_extras,
+            "path": str(_REGISTRY_MINDS)}
+
+
+def scan_projects_db() -> dict:
+    if not _PROJECTS_DB.exists():
+        return {"present": False, "n": 0}
+    try:
+        con = sqlite3.connect(str(_PROJECTS_DB))
+        cur = con.cursor()
+        rows = cur.execute(
+            "SELECT name, domain, sensitivity FROM projects ORDER BY name"
+        ).fetchall()
+        sens_counter = Counter(r[2] for r in rows)
+        domains = Counter(r[1] for r in rows)
+        con.close()
+        return {"present": True, "n": len(rows),
+                "by_sensitivity": dict(sens_counter),
+                "top_domains": dict(domains.most_common(3)),
+                "path": str(_PROJECTS_DB)}
+    except Exception as e:
+        return {"present": True, "n": 0, "error": str(e)}
+
+
+def scan_adapters() -> dict:
+    out: dict = {"path": str(_ADAPTERS), "kinds": {}}
+    if not _ADAPTERS.exists():
+        return out
+    for kind in ("minds", "operators", "cycles", "merged", "heads"):
+        d = _ADAPTERS / kind
+        if not d.exists():
+            out["kinds"][kind] = {"n": 0, "size": 0}
+            continue
+        sf_name = "heads.safetensors" if kind == "heads" else "adapter.safetensors"
+        n = 0
+        size = 0
+        names: list[str] = []
+        for sub in d.iterdir():
+            if sub.is_dir() and not sub.name.startswith("_"):
+                sf = sub / sf_name
+                if sf.exists():
+                    n += 1
+                    try:
+                        size += sf.stat().st_size
+                    except OSError:
+                        pass
+                    names.append(sub.name)
+        out["kinds"][kind] = {
+            "n": n, "size": size,
+            "names": sorted(names)[:10],
+        }
+    return out
+
+
+def scan_datasets() -> dict:
+    if not _DATASETS.exists():
+        return {"present": False, "n": 0, "size": 0}
+    n, size = _count_with_files(_DATASETS)
+    return {"present": True, "n": n, "size": size, "path": str(_DATASETS)}
+
+
+def scan_models_local() -> dict:
+    if not _MODELS.exists():
+        return {"present": False, "n": 0, "size": 0}
+    n, size = 0, 0
+    for sub in _MODELS.iterdir():
+        if sub.is_dir():
+            sub_size = _dir_size(sub)
+            if sub_size > 0:
+                n += 1
+                size += sub_size
+    return {"present": True, "n": n, "size": size, "path": str(_MODELS)}
+
+
+def scan_hf_cache() -> dict:
+    if not _HF_CACHE.exists():
+        return {"present": False, "n": 0, "size": 0}
+    n, size = 0, 0
+    for sub in _HF_CACHE.iterdir():
+        if sub.is_dir() and sub.name.startswith("models--"):
+            n += 1
+            size += _dir_size(sub)
+    return {"present": True, "n": n, "size": size, "path": str(_HF_CACHE)}
+
+
+def scan_recent_runs() -> dict:
+    out: dict = {"by_kind": {}}
+    if not _TRAIN_ROOT.exists():
+        return out
+    for kind in ("auto", "minds", "operators", "cycles", "heads"):
+        d = _TRAIN_ROOT / kind
+        if not d.exists():
+            out["by_kind"][kind] = {"n": 0, "latest": None}
+            continue
+        runs = []
+        for sub in d.rglob("adapter.safetensors"):
+            runs.append((sub.parent, sub.parent.stat().st_mtime))
+        runs.sort(key=lambda t: -t[1])
+        out["by_kind"][kind] = {
+            "n": len(runs),
+            "latest_path": str(runs[0][0]) if runs else None,
+            "latest_ts": runs[0][1] if runs else None,
+        }
+    return out
+
+
+def scan_reports() -> dict:
+    out: dict = {}
+    for label, sub in [
+        ("evaluate", "evaluate"),
+        ("choir", "choir"),
+        ("shuffle", "shuffle"),
+        ("converse", "converse"),
+    ]:
+        d = _TRAIN_ROOT / sub
+        if not d.exists():
+            out[label] = 0
+        else:
+            out[label] = sum(1 for p in d.rglob("*") if p.is_file())
+    return out
+
+
+# ─── Render ───────────────────────────────────────────────────────────────
+
+def render_scan(*, brief: bool = False) -> str:
+    from . import awareness as A
+
+    hw = A.hardware_state()
+    mem = A.memory_state()
+    minds = scan_minds_registry()
+    projects = scan_projects_db()
+    adapters = scan_adapters()
+    datasets = scan_datasets()
+    local_models = scan_models_local()
+    hf = scan_hf_cache()
+    runs = scan_recent_runs()
+    reports = scan_reports()
+    active = A.list_active()
+    ports = A.listening_ports()
+    procs = A.mlx_processes()
+    active_pids = {int(r.get("pid", 0)) for r in active}
+
+    lines: list[str] = []
+    add = lines.append
+    rule = "═" * 78
+    sub = "─" * 78
+    add(rule)
+    add(f"  [scan]  what's out there  ·  {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    add(rule)
+    add("")
+
+    # Hardware one-liner
+    cpu = hw.get("cpu_brand", "?")
+    mem_str = _human_bytes(hw.get("memsize")) if "memsize" in hw else "?"
+    gpu = hw.get("gpu_name", "?")
+    gpu_cores = hw.get("gpu_cores")
+    disk = _human_bytes(hw.get("disk_free")) + " free" if "disk_free" in hw else ""
+    add(_bold(_green("  HARDWARE")) + f"     {cpu} · {mem_str} unified"
+        + (f" · {gpu_cores} GPU cores" if gpu_cores else "")
+        + (f" · {disk}" if disk else ""))
+    add("")
+
+    # Registry
+    add(_bold(_cyan("  REGISTRY")))
+    extras_n = minds.get("with_extras", 0)
+    add(f"    minds      {_yellow(str(minds.get('n', 0)))} discoverable  "
+        + _dim(f"(with extras: {extras_n})"))
+    top_domains = projects.get("top_domains", {})
+    add(f"    projects   {_yellow(str(projects.get('n', 0)))} in projects.db  "
+        + _dim(f"(top domains: {top_domains})"))
+    add("")
+
+    # Trained
+    add(_bold(_magenta("  TRAINED")))
+    width = max((len(k) for k in adapters.get("kinds", {})), default=0)
+    for kind, info in adapters.get("kinds", {}).items():
+        n = info["n"]
+        size = info["size"]
+        names = info.get("names", [])
+        marker = _green("●") if n > 0 else _dim("○")
+        sample = (", ".join(names[:5]) + ("…" if len(names) > 5 else "")) if names else ""
+        add(f"    {marker} {kind.ljust(width)}   {_yellow(str(n).rjust(3))}  "
+            f"{_dim(_human_bytes(size).rjust(10))}  {_dim(sample)}")
+    add("")
+
+    # Datasets / Models
+    add(_bold(_blue("  STORAGE")))
+    add(f"    datasets         {datasets.get('n', 0):>3}  "
+        f"{_dim(_human_bytes(datasets.get('size', 0)).rjust(10))}  "
+        f"{_dim(str(_DATASETS))}")
+    add(f"    fused models     {local_models.get('n', 0):>3}  "
+        f"{_dim(_human_bytes(local_models.get('size', 0)).rjust(10))}  "
+        f"{_dim(str(_MODELS))}")
+    add(f"    HF cache repos   {hf.get('n', 0):>3}  "
+        f"{_dim(_human_bytes(hf.get('size', 0)).rjust(10))}  "
+        f"{_dim(str(_HF_CACHE))}")
+    add("")
+
+    # Recent runs
+    add(_bold(_yellow("  RECENT RUNS")))
+    for kind, info in runs.get("by_kind", {}).items():
+        n = info["n"]
+        marker = _green("●") if n > 0 else _dim("○")
+        latest = info.get("latest_ts")
+        latest_s = ""
+        if latest:
+            age = time.time() - latest
+            if age < 3600:
+                latest_s = f"latest {int(age/60)}m ago"
+            elif age < 86400:
+                latest_s = f"latest {age/3600:.1f}h ago"
+            else:
+                latest_s = f"latest {age/86400:.1f}d ago"
+        add(f"    {marker} {kind.ljust(8)}   runs={n:>3}   {_dim(latest_s)}")
+    add("")
+
+    # Reports
+    rep_total = sum(reports.values())
+    add(_bold(_yellow("  REPORTS")) + f"      {rep_total} files  " +
+        _dim(" · ".join(f"{k}={v}" for k, v in reports.items() if v)))
+    add("")
+
+    # Live ops
+    add(_bold(_green("  LIVE")))
+    add(f"    sessions         {len(active)} active heartbeat(s)")
+    mlx_listeners = [p for p in ports if "Python" in p.get("command", "") or
+                     p.get("port", 0) >= 8080]
+    add(f"    LISTEN ports     {len(ports)} total  "
+        f"{_dim(f'(mlx-ish: {len(mlx_listeners)})')}")
+    add(f"    mlx processes    {len(procs)}")
+    add("")
+
+    # Anomalies
+    add(_bold(_red("  WORTH NOTICING")))
+    anomalies: list[str] = []
+    if "disk_free" in hw and "disk_total" in hw:
+        free_pct = 100 * hw["disk_free"] / max(1, hw["disk_total"])
+        if free_pct < 5:
+            anomalies.append(f"disk free is below 5%  ({_human_bytes(hw['disk_free'])})")
+        elif free_pct < 15:
+            anomalies.append(f"disk free is low  ({free_pct:.0f}% remaining)")
+    unmanaged_listeners = [p for p in ports if p["pid"] not in active_pids
+                           and p["port"] >= 8080]
+    if unmanaged_listeners:
+        anomalies.append(
+            f"{len(unmanaged_listeners)} LISTEN port(s) on >=8080 not in our heartbeat registry — "
+            "investigate before any blind kill"
+        )
+    stale = [r for r in A.list_all() if not r.get("_is_alive") and
+             r.get("status") == "running"]
+    if stale:
+        anomalies.append(f"{len(stale)} stale heartbeat(s) — `mlx train aware --cleanup` to remove")
+    if not anomalies:
+        anomalies.append(_dim("(nothing — system is consistent)"))
+    for a in anomalies:
+        add(f"    {a}")
+
+    add("")
+    add(rule)
+    add(_dim(f"  # {SCHEMA_VERSION}"))
+    return "\n".join(lines)
+
+
+def _cmd_train_scan(argv: list[str]) -> int:
+    if argv and argv[0] in ("-h", "--help"):
+        _print_help()
+        return 0
+    ap = argparse.ArgumentParser(prog="mlx train scan", add_help=False)
+    ap.add_argument("-h", "--help", action="store_true")
+    ap.add_argument("--brief", action="store_true",
+                    help="One-line summary instead of full dashboard")
+    ap.add_argument("--json", action="store_true",
+                    help="Emit raw scan data as JSON instead of rendered text")
+    args = ap.parse_args(argv)
+    if args.help:
+        _print_help()
+        return 0
+
+    if args.json:
+        from . import awareness as A
+        snap = {
+            "ts": time.time(),
+            "schema": SCHEMA_VERSION,
+            "hardware": A.hardware_state(),
+            "memory": A.memory_state(),
+            "registry_minds": scan_minds_registry(),
+            "projects": scan_projects_db(),
+            "adapters": scan_adapters(),
+            "datasets": scan_datasets(),
+            "models_local": scan_models_local(),
+            "hf_cache": scan_hf_cache(),
+            "recent_runs": scan_recent_runs(),
+            "reports": scan_reports(),
+            "sessions_active": A.list_active(),
+            "listening_ports": A.listening_ports(),
+            "mlx_processes": A.mlx_processes(),
+        }
+        print(json.dumps(snap, indent=2, default=str))
+        return 0
+
+    print(render_scan(brief=args.brief))
+    return 0
+
+
+def _print_help() -> None:
+    print(_bold("mlx train scan") + " — laser scan of everything on this machine")
+    print()
+    print(_bold(_yellow("Usage")))
+    print("  mlx train scan                full dashboard")
+    print("  mlx train scan --json         raw JSON for piping/scripting")
+    print()
+    print(_bold(_yellow("What it covers")))
+    print("  hardware · memory · registry minds · projects.db · trained adapters")
+    print("  datasets · fused models · HF cache · recent runs · reports")
+    print("  active sessions · LISTEN ports · mlx processes · anomalies")
+    print()
+    print(_dim(f"  read-only — does not load any model. Schema: {SCHEMA_VERSION}"))

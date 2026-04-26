@@ -14200,8 +14200,14 @@ def _cmd_train_from_cache(argv: list[str]) -> int:
 
 def _cmd_train_router(argv: list[str]) -> int:
     """Dispatch `mlx train apply|from-cache|live|report|minds|operator|...`.
-    Back-compat: `mlx train` with no sub defers to the old candidates-queue apply.
+
+    Bare `mlx train` (and `mlx train help`) renders the structured grouped
+    help screen with the strange-loop banner — the CLI's table of contents.
+    Back-compat: `mlx train apply` still works (legacy candidates-queue apply).
     """
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        from mlxs.train._banner import help_command
+        return help_command(argv[1:] if argv else [])
     if argv and argv[0] == "from-cache":
         return _cmd_train_from_cache(argv[1:])
     if argv and argv[0] == "live":
@@ -14282,6 +14288,12 @@ def _cmd_train_router(argv: list[str]) -> int:
     if argv and argv[0] == "aware":
         from mlxs.train.aware import _cmd_train_aware
         return _cmd_train_aware(argv[1:])
+    if argv and argv[0] == "scan":
+        from mlxs.train.scan import _cmd_train_scan
+        return _cmd_train_scan(argv[1:])
+    if argv and argv[0] == "corpus":
+        from mlxs.train.corpus import _cmd_train_corpus
+        return _cmd_train_corpus(argv[1:])
     # Fallthrough: existing apply-based train implementation
     return _cmd_train(argv)
 
