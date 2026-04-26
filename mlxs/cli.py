@@ -14199,11 +14199,74 @@ def _cmd_train_from_cache(argv: list[str]) -> int:
 
 
 def _cmd_train_router(argv: list[str]) -> int:
-    """Dispatch `mlx train apply|from-cache|...`.
+    """Dispatch `mlx train apply|from-cache|live|report|minds|operator|...`.
     Back-compat: `mlx train` with no sub defers to the old candidates-queue apply.
     """
     if argv and argv[0] == "from-cache":
         return _cmd_train_from_cache(argv[1:])
+    if argv and argv[0] == "live":
+        from mlxs.train.cli import _cmd_train_live
+        return _cmd_train_live(argv[1:])
+    if argv and argv[0] == "report":
+        from mlxs.train.cli import _cmd_train_report
+        return _cmd_train_report(argv[1:])
+    if argv and argv[0] == "minds":
+        from mlxs.train.minds import _cmd_train_minds
+        return _cmd_train_minds(argv[1:])
+    if argv and argv[0] == "operator":
+        from mlxs.train.operator import _cmd_train_operator
+        return _cmd_train_operator(argv[1:])
+    if argv and argv[0] == "inhabit":
+        from mlxs.train.inhabit import _cmd_train_inhabit
+        return _cmd_train_inhabit(argv[1:])
+    if argv and argv[0] == "compare":
+        from mlxs.train.inhabit import _cmd_train_compare
+        return _cmd_train_compare(argv[1:])
+    if argv and argv[0] == "choir":
+        from mlxs.train.inhabit import _cmd_train_choir
+        return _cmd_train_choir(argv[1:])
+    if argv and argv[0] == "test":
+        from mlxs.train.tests.runner import run_all
+        return run_all()
+    if argv and argv[0] == "heads":
+        from mlxs.train.heads import _cmd_train_heads
+        return _cmd_train_heads(argv[1:])
+    if argv and argv[0] == "converse":
+        from mlxs.train.converse import _cmd_train_converse
+        return _cmd_train_converse(argv[1:])
+    if argv and argv[0] == "graph":
+        from mlxs.train.graph import _cmd_train_graph
+        return _cmd_train_graph(argv[1:])
+    if argv and argv[0] == "shuffle":
+        from mlxs.train.shuffle import _cmd_train_shuffle
+        return _cmd_train_shuffle(argv[1:])
+    if argv and argv[0] in ("evaluate-mind", "evaluate"):
+        from mlxs.train.evaluate import _cmd_train_evaluate
+        return _cmd_train_evaluate(argv[1:])
+    if argv and argv[0] == "merge":
+        from mlxs.train.merge import _cmd_train_merge
+        return _cmd_train_merge(argv[1:])
+    if argv and argv[0] == "cycle":
+        from mlxs.train.cycle import _cmd_train_cycle
+        return _cmd_train_cycle(argv[1:])
+    if argv and argv[0] == "serve":
+        from mlxs.train.serve import _cmd_train_serve
+        return _cmd_train_serve(argv[1:])
+    if argv and argv[0] == "watch":
+        from mlxs.train.watch import _cmd_train_watch
+        return _cmd_train_watch(argv[1:])
+    if argv and argv[0] == "spec":
+        from mlxs.train.spec import _cmd_train_spec
+        return _cmd_train_spec(argv[1:])
+    if argv and argv[0] == "diff":
+        from mlxs.train.diff import _cmd_train_diff
+        return _cmd_train_diff(argv[1:])
+    if argv and argv[0] == "observatory":
+        from mlxs.train.observatory import _cmd_train_observatory
+        return _cmd_train_observatory(argv[1:])
+    if argv and argv[0] == "status":
+        from mlxs.train.status import _cmd_train_status
+        return _cmd_train_status(argv[1:])
     # Fallthrough: existing apply-based train implementation
     return _cmd_train(argv)
 
@@ -15364,7 +15427,7 @@ _SUBCOMMAND_GROUPS = [
         ("signals",          "Print 9 signal arrays from the last forward pass (layer/attention/residual/gate/rmsnorm/q_proj/logit_lens/entropy_lens/spectral)"),
         ("zones",            "Aggregate layer_stats into 5 neurotransmitter zones (GLU/GABA/ACh/NE/DA) + DA learning-moment score"),
         ("train-candidates", "Queue turns with DA above threshold to ~/.mlx/candidates.jsonl"),
-        ("train",            "Training runner (subs: apply | from-cache)"),
+        ("train",            "Training runner (subs: live | minds | operator | observatory | status | spec | diff | inhabit | compare | choir | converse | shuffle | heads | graph | merge | cycle | evaluate-mind | serve | watch | report | test)"),
     ]),
     ("Self-awareness + healing", [
         ("self",      "Emit a compact summary of mlxs's own source, pipe-able into a system prompt (mlx self [tree|functions|full])"),
