@@ -48,6 +48,7 @@ BENCH_WRAPPER = Path.home() / ".supervision" / "run-bench"
 DEFAULT_PROBE_PORT_BASE = 19000
 DEFAULT_PROBE_TIMEOUT_S = 90
 DEFAULT_FIRST_TOKEN_TIMEOUT_S = 30
+DEFAULT_SMOKE_TIMEOUT_S = 60
 
 
 # ─── Axes — 10 variants each ──────────────────────────────────────────────
@@ -202,6 +203,36 @@ def _probe_port(port: int, *, timeout: float) -> tuple[bool, str]:
     return False, last_err or "timeout"
 
 
+def _smoke_probe(port: int, *, model: str = "default",
+                  timeout: float = DEFAULT_SMOKE_TIMEOUT_S) -> tuple[bool, str]:
+    """Send a tiny chat completion. A server can have /health=200 and still
+    be incoherent — only token output proves the model can save us."""
+    import urllib.request
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": "say ok"}],
+        "max_tokens": 4,
+        "temperature": 0.0,
+    }).encode()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/chat/completions",
+        data=body, method="POST",
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            payload = r.read().decode("utf-8", errors="replace")
+        try:
+            obj = json.loads(payload)
+            choices = obj.get("choices", [])
+            if choices and choices[0].get("message", {}).get("content"):
+                return True, f"got_token: {choices[0]['message']['content'][:30]!r}"
+            return False, f"no_content: {payload[:200]}"
+        except json.JSONDecodeError:
+            return False, f"bad_json: {payload[:200]}"
+    except Exception as e:  # noqa: BLE001
+        return False, f"{type(e).__name__}: {e}"
+
+
 def trial_one(cell: Cell, *,
               port: int,
               probe_timeout: float = DEFAULT_PROBE_TIMEOUT_S,
@@ -242,7 +273,20 @@ def trial_one(cell: Cell, *,
         record["probe_ok"] = ok
         record["probe_reason"] = why
         record["spawn_to_health_s"] = time.time() - t0
-        if not ok and proc.poll() is None:
+
+        # Smoke probe: a server with /health=200 but no inference can't save us.
+        # Only token emission counts as living tissue.
+        if ok:
+            smoke_ok, smoke_why = _smoke_probe(port, model=model_v["alias"])
+            record["smoke_ok"] = smoke_ok
+            record["smoke_reason"] = smoke_why
+            record["spawn_to_token_s"] = time.time() - t0
+            if not smoke_ok:
+                # Health says alive; tokens say comatose. Demote to fail.
+                record["probe_ok"] = False
+                record["probe_reason"] = f"smoke_failed: {smoke_why}"
+
+        if not record.get("probe_ok") and proc.poll() is None:
             # Capture some output for diagnosis
             try:
                 proc.terminate()

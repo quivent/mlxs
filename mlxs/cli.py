@@ -15571,6 +15571,13 @@ def _cmd_fleet(argv: list[str]) -> int:
     return _fleet_main(argv)
 
 
+def _cmd_discover(argv: list[str]) -> int:
+    """Scan for inference paths outside the hardcoded fleet — the body reaching
+    outside its known substrate when MLX or its known models can't save it."""
+    from mlxs.discovery import main as _disc_main
+    return _disc_main(argv)
+
+
 def _cmd_cells(argv: list[str]) -> int:
     """Show the cell mesh, or run a Cell with apoptosis-aware restart.
 
@@ -15704,6 +15711,7 @@ _COMMANDS = {
     "preflight":      _cmd_preflight,    # probe model artifacts before load
     "residue":        _cmd_residue,      # the Godel residue tracker
     "fleet":          _cmd_fleet,        # 1000-redundancy bringup lattice
+    "discover":       _cmd_discover,     # scan for unknown frameworks/models
 }
 
 
