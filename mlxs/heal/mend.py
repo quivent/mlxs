@@ -141,6 +141,80 @@ def dispatch_train_code(prompt: str, workspace: Path) -> tuple[bool, str]:
     return success, out[-2000:]
 
 
+# ─── Layer I — proposer/critic debate ─────────────────────────────────────
+# Two Llama dispatches per fix: one proposes, one critiques. Only deploy
+# if the critic green-lights. Cheap correctness multiplier on harder fixes.
+
+_PROPOSER_SYSTEM = """\
+You are the proposer in a two-agent debate about how to fix an mlxs
+failure. Read the failure tail. Propose a SPECIFIC fix.
+
+Output format:
+  <plan>
+  Cause: one sentence about what went wrong.
+  Fix:   one paragraph; concrete files/edits/commands.
+  Risk:  one sentence about what could go wrong.
+  </plan>
+
+Do NOT execute. Do NOT emit train-code XML tags. Just write the plan.
+"""
+
+_CRITIC_SYSTEM = """\
+You are the critic in a two-agent debate. The proposer will give you a
+<plan>. The user will give you a <failure>. Your job is to APPROVE or
+REJECT the plan.
+
+Output format exactly:
+  <verdict>APPROVE</verdict>
+  or
+  <verdict>REJECT</verdict>
+  <reason>one paragraph</reason>
+
+Reject if: the plan is too vague to test, the plan would mask the
+problem instead of fixing it, the plan rewrites unrelated code, or
+the plan contradicts the failure evidence. Approve if the plan is
+specific, testable, and addresses the actual root cause shown in the
+failure.
+"""
+
+
+def _llama_quick(server: str, system: str, user: str, *,
+                 model: str = "default", max_tokens: int = 1024) -> str:
+    from mlxs.train.drive import _llama_chat
+    return _llama_chat(server, system,
+                        [{"role": "user", "content": user}],
+                        model=model, temperature=0.3, max_tokens=max_tokens)
+
+
+def debate_fix(failure_tail: str, *,
+               server: str = "http://127.0.0.1:8081",
+               model: str = "default") -> dict:
+    """Run proposer→critic. Returns {'approved', 'plan', 'verdict', 'reason'}."""
+    plan_reply = _llama_quick(server, _PROPOSER_SYSTEM,
+                               f"<failure>\n{failure_tail}\n</failure>",
+                               model=model)
+    m_plan = re.search(r"<plan>(.*?)</plan>", plan_reply, re.S | re.I)
+    plan = m_plan.group(1).strip() if m_plan else plan_reply.strip()
+
+    critic_user = (
+        f"<failure>\n{failure_tail}\n</failure>\n\n"
+        f"<plan>\n{plan}\n</plan>"
+    )
+    critic_reply = _llama_quick(server, _CRITIC_SYSTEM, critic_user, model=model)
+    m_v = re.search(r"<verdict>\s*(APPROVE|REJECT)\s*</verdict>",
+                    critic_reply, re.I)
+    m_r = re.search(r"<reason>(.*?)</reason>", critic_reply, re.S | re.I)
+    verdict = (m_v.group(1).upper() if m_v else "REJECT")
+    reason = (m_r.group(1).strip() if m_r else critic_reply.strip())
+
+    return {
+        "approved": verdict == "APPROVE",
+        "plan": plan,
+        "verdict": verdict,
+        "reason": reason,
+    }
+
+
 class MendCell(Cell):
     """Llama-driven diagnoser cell."""
 
@@ -404,7 +478,22 @@ def main(argv: list[str] | None = None) -> int:
                     help="Run one diagnostic cycle and exit (no daemon)")
     ap.add_argument("--seed", action="store_true",
                     help="Hand-seed the recipe library if empty, then exit")
+    ap.add_argument("--debate", action="store_true",
+                    help="Run proposer/critic debate before dispatching the fix")
+    ap.add_argument("--server", default="http://127.0.0.1:8081",
+                    help="Llama server URL (used by --debate)")
     args = ap.parse_args(argv)
+
+    if args.debate:
+        # One-shot debate over the most recent failure. Useful for review;
+        # does not auto-dispatch.
+        tail, sig = recent_failure()
+        if not sig:
+            print("(no failure to debate)")
+            return 0
+        result = debate_fix(tail, server=args.server)
+        print(json.dumps(result, indent=2))
+        return 0 if result.get("approved") else 1
 
     if args.seed:
         n = _seed_recipes()

@@ -530,6 +530,172 @@ def diff_genomes(a_id: str, b_id: str, out_dir: Path | None = None) -> dict:
     }
 
 
+# ─── Twin sync (H) ────────────────────────────────────────────────────────
+# Two mlxs nodes share heritable state via ssh+rsync. Each twin is the
+# other's "outside layer" — the diploid pattern made real.
+
+import subprocess
+
+
+def _have_cmd(name: str) -> bool:
+    try:
+        subprocess.run(["which", name], capture_output=True, timeout=3)
+        return True
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def _ssh_run(host: str, cmd: str, *, timeout: int = 30) -> tuple[bool, str]:
+    try:
+        r = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, cmd],
+            capture_output=True, text=True, timeout=timeout)
+        out = (r.stdout or "") + (r.stderr or "")
+        return r.returncode == 0, out
+    except (subprocess.SubprocessError, OSError) as e:
+        return False, f"ssh error: {type(e).__name__}: {e}"
+
+
+def push_to_peer(host: str, *, dry_run: bool = False) -> dict[str, Any]:
+    """Push latest genome + recipes to a peer via rsync over ssh."""
+    out: dict[str, Any] = {"host": host, "pushed": [], "errors": []}
+
+    # Latest genome
+    rows = list_genomes()
+    if not rows:
+        out["errors"].append("no genomes locally to push")
+        return out
+    latest = sorted(rows, key=lambda r: r["created_at"] or "")[-1]
+    src = latest["path"]
+
+    rsync_args = ["rsync", "-az", "--mkpath" if not dry_run else "-n",
+                   src, f"{host}:.mlx/genomes/"]
+    if dry_run:
+        rsync_args = ["rsync", "-azn", src, f"{host}:.mlx/genomes/"]
+    try:
+        r = subprocess.run(rsync_args, capture_output=True, text=True, timeout=120)
+        if r.returncode == 0:
+            out["pushed"].append(f"genome:{latest['id']}")
+        else:
+            out["errors"].append(f"rsync genome: {(r.stderr or '').strip()[:200]}")
+    except (subprocess.SubprocessError, OSError) as e:
+        out["errors"].append(f"rsync genome failed: {type(e).__name__}: {e}")
+
+    # Recipes
+    if RECIPES_PATH.exists():
+        try:
+            rsync_args2 = ["rsync", "-az" + ("n" if dry_run else ""),
+                            str(RECIPES_PATH), f"{host}:.mlx/heal-recipes.peer.jsonl"]
+            r2 = subprocess.run(rsync_args2, capture_output=True, text=True, timeout=60)
+            if r2.returncode == 0:
+                out["pushed"].append("recipes:as-peer")
+            else:
+                out["errors"].append(f"rsync recipes: {(r2.stderr or '').strip()[:200]}")
+        except (subprocess.SubprocessError, OSError) as e:
+            out["errors"].append(f"rsync recipes failed: {type(e).__name__}: {e}")
+    return out
+
+
+def pull_from_peer(host: str) -> dict[str, Any]:
+    """Pull every peer genome into local cache; additively merge any new ones."""
+    out: dict[str, Any] = {"host": host, "pulled": [], "imported": [], "errors": []}
+
+    # rsync the peer's genome dir (additive — only new ones)
+    GENOME_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        r = subprocess.run(
+            ["rsync", "-az", "--ignore-existing",
+             f"{host}:.mlx/genomes/", str(GENOME_DIR) + "/"],
+            capture_output=True, text=True, timeout=180)
+        if r.returncode != 0:
+            out["errors"].append(f"rsync: {(r.stderr or '').strip()[:200]}")
+            return out
+    except (subprocess.SubprocessError, OSError) as e:
+        out["errors"].append(f"rsync failed: {type(e).__name__}: {e}")
+        return out
+
+    # Identify any new genomes (those not already in our lineage)
+    known_ids = {e.get("id") for e in _read_lineage()}
+    for row in list_genomes():
+        gid = row.get("id")
+        if gid and gid not in known_ids:
+            try:
+                result = import_genome(Path(row["path"]))
+                out["imported"].append({"id": gid, "result": result})
+            except Exception as e:  # noqa: BLE001
+                out["errors"].append(f"import {gid}: {type(e).__name__}: {e}")
+        else:
+            out["pulled"].append(gid)
+
+    # Recipe-level conflict resolution: prefer entries with higher win ratio
+    peer_recipes_path = Path.home() / ".mlx" / "heal-recipes.peer.jsonl"
+    try:
+        r = subprocess.run(
+            ["rsync", "-az", f"{host}:.mlx/heal-recipes.jsonl",
+             str(peer_recipes_path)],
+            capture_output=True, text=True, timeout=60)
+        if r.returncode == 0 and peer_recipes_path.exists():
+            merged = _merge_recipe_files(RECIPES_PATH, peer_recipes_path)
+            out["recipes_merged"] = merged
+    except (subprocess.SubprocessError, OSError) as e:
+        out["errors"].append(f"recipe pull failed: {type(e).__name__}: {e}")
+
+    return out
+
+
+def _merge_recipe_files(local: Path, peer: Path) -> int:
+    """Conflict resolution by win/loss ratio. Returns count of new/upgraded entries."""
+    def _load(p: Path) -> list[dict]:
+        if not p.exists():
+            return []
+        out: list[dict] = []
+        try:
+            with p.open() as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        out.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            pass
+        return out
+
+    by_sig: dict[str, dict] = {}
+    for r in _load(local):
+        s = r.get("sig", "")
+        if s:
+            by_sig[s] = r
+
+    n_changed = 0
+    for r in _load(peer):
+        s = r.get("sig", "")
+        if not s:
+            continue
+        if s not in by_sig:
+            by_sig[s] = r
+            n_changed += 1
+            continue
+        ours = by_sig[s]
+        ours_total = int(ours.get("wins", 0)) + int(ours.get("losses", 0))
+        theirs_total = int(r.get("wins", 0)) + int(r.get("losses", 0))
+        ours_ratio = (int(ours.get("wins", 0)) / ours_total) if ours_total else 0.0
+        theirs_ratio = (int(r.get("wins", 0)) / theirs_total) if theirs_total else 0.0
+        # Prefer the entry with the higher win ratio AND more samples
+        if theirs_ratio > ours_ratio or (theirs_ratio == ours_ratio
+                                          and theirs_total > ours_total):
+            by_sig[s] = r
+            n_changed += 1
+
+    if n_changed:
+        with local.open("w") as f:
+            for r in by_sig.values():
+                f.write(json.dumps(r) + "\n")
+    return n_changed
+
+
 # ─── CLI ──────────────────────────────────────────────────────────────────
 
 def main(argv: list[str] | None = None) -> int:
@@ -563,6 +729,13 @@ def main(argv: list[str] | None = None) -> int:
     p_diff.add_argument("b", help="second genome id")
 
     sub.add_parser("lineage", help="Print lineage chain")
+
+    p_push = sub.add_parser("push", help="Push latest genome to a peer (twin sync)")
+    p_push.add_argument("host", help="ssh-reachable peer hostname")
+    p_push.add_argument("--dry-run", action="store_true")
+
+    p_pull = sub.add_parser("pull", help="Pull peer's genomes; additive import; recipe merge by win-ratio")
+    p_pull.add_argument("host", help="ssh-reachable peer hostname")
 
     args = ap.parse_args(argv)
 
@@ -619,6 +792,16 @@ def main(argv: list[str] | None = None) -> int:
                   f"{entry.get('created_at') or entry.get('imported_at')}  "
                   f"[{kind}]  {entry.get('label', '')}")
         return 0
+
+    if args.cmd == "push":
+        result = push_to_peer(args.host, dry_run=args.dry_run)
+        print(json.dumps(result, indent=2))
+        return 0 if not result.get("errors") else 1
+
+    if args.cmd == "pull":
+        result = pull_from_peer(args.host)
+        print(json.dumps(result, indent=2, default=str))
+        return 0 if not result.get("errors") else 1
 
     return 1
 
