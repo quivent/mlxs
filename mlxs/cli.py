@@ -7374,6 +7374,14 @@ def _session_save(name: str, messages: list[dict]) -> None:
     p.write_text(_j.dumps(messages, indent=2))
 
 
+def _tok_int(v, fallback: int = 0) -> int:
+    """Parse a token-count metadata value tolerating ``~`` approximation prefix and other noise."""
+    try:
+        return int(str(v).lstrip("~").strip() or fallback)
+    except (TypeError, ValueError):
+        return fallback
+
+
 def _cmd_sessions(argv: list[str]) -> int:
     """mlx sessions — list saved conversations: message history (.json) and KV snapshots (.safetensors).
 
@@ -7588,7 +7596,7 @@ def _cmd_chat(argv: list[str]) -> int:
             body = _ctx.read_body(name)
             if body is not None:
                 src_path = _ctx.resolve_context_source(name)
-                _tok = int(_ctx.read_meta(name).get("tokens", max(1, len(body) // 4)))
+                _tok = _tok_int(_ctx.read_meta(name).get("tokens"), max(1, len(body) // 4))
                 system_parts.append(body)
                 ctx_sources.append((name, str(src_path) if src_path else "(found)", len(body), _tok))
                 _system_tok_total += _tok
@@ -7617,7 +7625,7 @@ def _cmd_chat(argv: list[str]) -> int:
                     print(_yellow(f"  [context] stack entry '{name}' not found — skipping"), file=sys.stderr)
                     continue
                 src_path = _ctx.resolve_context_source(name)
-                _tok = int(_ctx.read_meta(name).get("tokens", max(1, len(body) // 4)))
+                _tok = _tok_int(_ctx.read_meta(name).get("tokens"), max(1, len(body) // 4))
                 system_parts.append(body)
                 ctx_sources.append((f"{name} (stack)", str(src_path) if src_path else "(found)", len(body), _tok))
                 _system_tok_total += _tok
@@ -7632,7 +7640,7 @@ def _cmd_chat(argv: list[str]) -> int:
                 body = _ctx.read_body(default_ctx)
                 if body:
                     src_path = _ctx.resolve_context_source(default_ctx)
-                    _tok = int(_ctx.read_meta(default_ctx).get("tokens", max(1, len(body) // 4)))
+                    _tok = _tok_int(_ctx.read_meta(default_ctx).get("tokens"), max(1, len(body) // 4))
                     system_parts.append(body)
                     ctx_sources.append((
                         f"{default_ctx} (default)" if _ctx.get_default() else f"{default_ctx} (bundled fallback)",
@@ -9002,6 +9010,130 @@ def _develop_safety_preflight(argv: list[str]) -> int | None:
         return 1
     print(_dim(f"[develop] safety branch: {sess.get('branch')}  (from {sess.get('original_branch','?')})"))
     return None
+
+
+def _cmd_militant(argv: list[str]) -> int:
+    """mlx militant — dispatch a task to a Qwen subordinate under Claude supervision.
+
+    A Claude agent issues a task; the supervisory orders are embedded verbatim
+    (Rule 9) into the subordinate's system prompt; Qwen executes; the response
+    returns to the Claude supervisor for review. The Manager-agent does NOT
+    load Qwen weights — this dispatches over HTTP to the Qwen process the
+    principal already runs at an OpenAI-shape endpoint.
+
+    Usage:
+      mlx militant "summarize file X"
+      echo "task" | mlx militant
+      mlx militant --qwen-url http://localhost:9000/v1 --max-tokens 4096 "..."
+    """
+    import argparse, json as _json, urllib.request as _ureq
+    p = argparse.ArgumentParser(
+        prog="mlx militant",
+        description="Dispatch a task to a Qwen subordinate under Claude supervision.",
+    )
+    p.add_argument("task", nargs="?", help="task description (defaults to stdin)")
+    p.add_argument("--qwen-url",
+                   default=os.environ.get("MILITANT_QWEN_URL", "http://localhost:8000/v1"),
+                   help="OpenAI-shape base URL for the principal's Qwen process")
+    p.add_argument("--orders",
+                   default=os.path.expanduser("~/.supervision/orders.md"),
+                   help="path to supervisory orders, embedded verbatim per Rule 9")
+    p.add_argument("--max-tokens", type=int, default=2048)
+    p.add_argument("--temperature", type=float, default=0.2,
+                   help="lower = more militant; less drift from orders")
+    p.add_argument("--supervisor", default="a Claude supervising agent",
+                   help="how the supervisor is named in the framing")
+    p.add_argument("--no-orders", action="store_true",
+                   help="skip embedding the supervisory orders (discouraged)")
+    p.add_argument("--stream", action="store_true",
+                   help="stream subordinate output to stdout as it arrives")
+    p.add_argument("--show-prompt", action="store_true",
+                   help="print the assembled system prompt and exit (dry-run)")
+    args = p.parse_args(argv)
+
+    task = args.task
+    if not task:
+        if sys.stdin.isatty():
+            print(_red("error: provide task as arg or via stdin"), file=sys.stderr)
+            return 2
+        task = sys.stdin.read().strip()
+    if not task:
+        print(_red("error: empty task"), file=sys.stderr)
+        return 2
+
+    orders_text = ""
+    if not args.no_orders:
+        try:
+            with open(args.orders, "r") as f:
+                orders_text = f.read()
+        except FileNotFoundError:
+            print(_yellow(f"warning: orders not found at {args.orders}; proceeding without"),
+                  file=sys.stderr)
+
+    system_prompt = (
+        "You are operating as a SUBORDINATE WORKER under the direct supervision "
+        f"of {args.supervisor}.\n\n"
+        "MILITANT MODE — chain of command:\n"
+        "  - The supervisor issues tasks. You execute them.\n"
+        "  - Your output is reviewed by the supervisor before reaching the principal.\n"
+        "  - Stay strictly within the orders below. No drift, no embellishment, no off-task prose.\n"
+        "  - If the task cannot be completed within the orders, say so in ONE sentence and stop.\n"
+        "  - No status theater, no apologies, no preamble.\n"
+    )
+    if orders_text:
+        system_prompt += (
+            "\n────── SUPERVISORY ORDERS (verbatim, binding on you as subordinate) ──────\n"
+            + orders_text
+            + "\n────── END ORDERS ──────\n"
+        )
+
+    if args.show_prompt:
+        print(system_prompt)
+        print("\n────── TASK ──────")
+        print(task)
+        return 0
+
+    payload = _json.dumps({
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": task},
+        ],
+        "max_tokens": args.max_tokens,
+        "temperature": args.temperature,
+        "stream": bool(args.stream),
+        "chat_template_args": {"enable_thinking": False},
+    }).encode()
+
+    url = args.qwen_url.rstrip("/") + "/chat/completions"
+    req = _ureq.Request(url, data=payload,
+                        headers={"Content-Type": "application/json"})
+    try:
+        with _ureq.urlopen(req, timeout=600) as r:
+            if args.stream:
+                for raw in r:
+                    line = raw.decode().rstrip()
+                    if not line or not line.startswith("data: "):
+                        continue
+                    chunk = line[6:]
+                    if chunk == "[DONE]":
+                        break
+                    try:
+                        ev = _json.loads(chunk)
+                    except _json.JSONDecodeError:
+                        continue
+                    delta = (ev.get("choices") or [{}])[0].get("delta", {}).get("content", "")
+                    if delta:
+                        sys.stdout.write(delta)
+                        sys.stdout.flush()
+                sys.stdout.write("\n")
+            else:
+                resp = _json.loads(r.read().decode())
+                content = (resp.get("choices") or [{}])[0].get("message", {}).get("content", "")
+                print(content)
+    except Exception as e:
+        print(_red(f"militant dispatch failed ({url}): {e}"), file=sys.stderr)
+        return 1
+    return 0
 
 
 def _cmd_develop(argv: list[str]) -> int:
@@ -10801,7 +10933,7 @@ def _context_list() -> int:
     if default:
         legend.append("★ = default")
     if stack:
-        legend.append(f"#N = stack position (total ≈ {sum(int(_ctx.read_meta(n).get('tokens',0)) for n in stack)} tok)")
+        legend.append(f"#N = stack position (total ≈ {sum(_tok_int(_ctx.read_meta(n).get('tokens')) for n in stack)} tok)")
     if legend:
         print(_dim("  " + "   ".join(legend)))
     return 0
@@ -13979,7 +14111,7 @@ def _cmd_pool(argv: list[str]) -> int:
         _pools.write(args.name, {**cfg, "stack": selected})
         if selected:
             print(_green(f"  pool stack set: {', '.join(selected)}"))
-            print(_dim(f"  total: {sum(int(_ctx.read_meta(n).get('tokens',0)) for n in selected):,} tok"))
+            print(_dim(f"  total: {sum(_tok_int(_ctx.read_meta(n).get('tokens')) for n in selected):,} tok"))
         else:
             print(_dim("  pool stack cleared"))
         return 0
@@ -15411,6 +15543,7 @@ _COMMANDS = {
     "profiles": _cmd_profiles,
     "proxy": _cmd_proxy,
     "develop": _cmd_develop,
+    "militant": _cmd_militant,  # Claude→Qwen subordinate dispatch under verbatim orders
     "code": _cmd_code,
     "generate": _cmd_gen,
     "chat": _cmd_chat,

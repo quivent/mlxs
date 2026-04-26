@@ -224,9 +224,12 @@ def _mtp_handle_chat(self):
 
     messages = body.get("messages", [])
     max_tokens = int(body.get("max_tokens", 512))
+    ct_args = dict(body.get("chat_template_args") or {})
+    ct_args.setdefault("enable_thinking", False)
     try:
         prompt = tok.apply_chat_template(messages, tokenize=False,
-                                         add_generation_prompt=True)
+                                         add_generation_prompt=True,
+                                         **ct_args)
     except Exception as e:
         self.send_response(400)
         self._set_cors_headers()
@@ -512,14 +515,15 @@ def _load_repl_model(args):
     return model, tokenizer, mtp_bank, adaptive_ctrl, bank_ctrl
 
 
-def build_prompt(tokenizer, history, system=None):
+def build_prompt(tokenizer, history, system=None, **template_kwargs):
     messages = []
     if system:
         messages.append({"role": "system", "content": system})
     messages.extend(history)
     if hasattr(tokenizer, "apply_chat_template"):
+        template_kwargs.setdefault("enable_thinking", False)
         return tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
+            messages, tokenize=False, add_generation_prompt=True, **template_kwargs
         )
     # Fallback plain format
     out = ""
