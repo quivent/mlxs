@@ -31,6 +31,7 @@ from .momentum_wave import MomentumWaveMethod
 from .replay_buffer import ReplayBufferMethod
 from .dpo_pair import DpoPairMethod
 from .propagate import PropagateMethod
+from .synthetic import SyntheticMethod
 
 
 _METHODS: dict[str, Method] = {
@@ -44,6 +45,7 @@ _METHODS: dict[str, Method] = {
         HebbianKVMethod(),
         ReplayBufferMethod(),
         PropagateMethod(),         # multi-granularity catch-firing-map-back
+        SyntheticMethod(),         # the WHOLE method-space as a single arm
         # Gradient-family
         GradientLoRAMethod(),
         MirrorDescentMethod(),
@@ -68,6 +70,8 @@ _ALIASES: dict[str, str] = {
     "fr":  "firing_threshold",
     "rb":  "replay_buffer",
     "pr":  "propagate",
+    "syn": "synthetic",
+    "synth": "synthetic",
     "gr":  "gradient_lora",
     "md":  "mirror_descent",
     "dpo": "dpo_pair",

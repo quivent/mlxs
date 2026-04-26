@@ -14279,6 +14279,9 @@ def _cmd_train_router(argv: list[str]) -> int:
     if argv and argv[0] == "pipeline":
         from mlxs.train.pipeline import _cmd_train_pipeline
         return _cmd_train_pipeline(argv[1:])
+    if argv and argv[0] == "aware":
+        from mlxs.train.aware import _cmd_train_aware
+        return _cmd_train_aware(argv[1:])
     # Fallthrough: existing apply-based train implementation
     return _cmd_train(argv)
 
@@ -15439,7 +15442,7 @@ _SUBCOMMAND_GROUPS = [
         ("signals",          "Print 9 signal arrays from the last forward pass (layer/attention/residual/gate/rmsnorm/q_proj/logit_lens/entropy_lens/spectral)"),
         ("zones",            "Aggregate layer_stats into 5 neurotransmitter zones (GLU/GABA/ACh/NE/DA) + DA learning-moment score"),
         ("train-candidates", "Queue turns with DA above threshold to ~/.mlx/candidates.jsonl"),
-        ("train",            "Training runner (subs: live | auto | teach-me | pipeline | propagate-grid | minds | operator | observatory | status | spec | diff | inhabit | compare | choir | converse | shuffle | heads | graph | merge | cycle | evaluate-mind | serve | watch | report | test)"),
+        ("train",            "Training runner (subs: live | auto | teach-me | pipeline | propagate-grid | aware | minds | operator | observatory | status | spec | diff | inhabit | compare | choir | converse | shuffle | heads | graph | merge | cycle | evaluate-mind | serve | watch | report | test)"),
     ]),
     ("Self-awareness + healing", [
         ("self",      "Emit a compact summary of mlxs's own source, pipe-able into a system prompt (mlx self [tree|functions|full])"),

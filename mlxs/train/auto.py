@@ -203,7 +203,7 @@ def _restore_snapshot(model, snapshot: dict) -> None:
 
 def run_session(cfg: AutoConfig) -> dict:
     """Run one autonomous session. Returns a summary dict."""
-    from . import learnings
+    from . import learnings, awareness
     from .session import TrainSession
     from .signals import TurnSignals, metacog_score
     from .deltas import snapshot_lora, per_layer_delta, total_delta as sum_delta
@@ -218,7 +218,16 @@ def run_session(cfg: AutoConfig) -> dict:
     from mlx_lm.models.cache import make_prompt_cache
     import mlx.core as mx
 
-    # Load model + LoRA
+    # Pre-flight memory check before model load
+    ok, reason = awareness.can_load_safely(cfg.model_alias)
+    if not ok:
+        print(_red(f"[auto] refusing to load: {reason}"), file=sys.stderr)
+        print(_dim(f"  see `mlx train aware` for state, --cleanup to free heartbeats"),
+              file=sys.stderr)
+        return {"error": "memory_pressure", "detail": reason}
+    print(_dim(f"  pre-flight: {reason}"))
+
+    # Load model + LoRA (with heartbeat tracking)
     repo = _resolve_model(cfg.model_alias)
     print(_bold(_cyan("[auto]")) + _dim(f"  loading {repo}"))
     model, tokenizer = load(repo)
@@ -276,6 +285,14 @@ def run_session(cfg: AutoConfig) -> dict:
             t, _, _ = _gen(model, tokenizer, p, system=None,
                            max_tokens=cfg.max_tokens, temperature=cfg.temperature)
             base_responses.append(t)
+
+    # Heartbeat — keeps `mlx train aware` honest about what we're doing
+    hb = awareness.Heartbeat(
+        session_id=session_id, role="auto", model=cfg.model_alias,
+        current={"target": cfg.target, "target_kind": cfg.target_kind, "turn": 0},
+    )
+    hb.write()
+    last_hb_ts = time.time()
 
     # Per-turn loop
     cache = make_prompt_cache(model)
@@ -402,6 +419,17 @@ def run_session(cfg: AutoConfig) -> dict:
         print(f"  t{t_i:03d}  {a_color(sym)}  {method_name:18s}  "
               f"Δ={tot:.2e}  meta={n_meta}  {shift_s}  reward={reward:+.3f}")
 
+        # Heartbeat update — at most every HEARTBEAT_INTERVAL_DEFAULT_SECS
+        now = time.time()
+        if now - last_hb_ts >= awareness.HEARTBEAT_INTERVAL_DEFAULT_SECS:
+            hb.update(current={"target": cfg.target, "turn": t_i,
+                               "method": method_name, "action": action,
+                               "last_shift": last_shift})
+            hb.write()
+            last_hb_ts = now
+
+    hb.update(current={"turn": cfg.turns, "target": cfg.target})
+    hb.complete("completed")
     save_lora(model, run_dir / "adapter.safetensors")
 
     # Session summary

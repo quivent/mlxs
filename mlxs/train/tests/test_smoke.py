@@ -16,6 +16,7 @@ class ImportSmokeTests(unittest.TestCase):
             spec, diff, observatory, status,
             auto, learnings, teach, eval_modes,
             propagate_grid, pipeline,
+            awareness, aware,
         )
 
     def test_all_methods_module(self) -> None:
