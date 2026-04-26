@@ -15538,6 +15538,46 @@ def _cmd_companions(argv: list[str]) -> int:
     return 2
 
 
+# ─── Body model: cells, mend, genome ─────────────────────────────────────
+
+def _cmd_mend(argv: list[str]) -> int:
+    """Llama-driven diagnoser cell. Reads recent failure tail; dispatches
+    `mlx train code` against the source tree; auto-revert is the safety belt."""
+    from mlxs.heal.mend import main as _mend_main
+    return _mend_main(argv)
+
+
+def _cmd_genome(argv: list[str]) -> int:
+    """Heritable state — export / import / roll / list / diff / lineage."""
+    from mlxs.genome import main as _genome_main
+    return _genome_main(argv)
+
+
+def _cmd_cells(argv: list[str]) -> int:
+    """Show the cell mesh — last heartbeat from every cell.
+
+    A cell with no beat in 30s is flagged yellow; over 120s, red.
+    """
+    from mlxs.cell import Cell
+    rows = Cell.peers()
+    if not rows:
+        print(_dim("(no cells reporting — start one with `mlx mend` "
+                   "or wire a daemon to inherit Cell)"))
+        return 0
+    now = time.time()
+    print(_bold(_yellow("cells")))
+    width = max(len(str(r.get("name", "?"))) for r in rows)
+    for r in rows:
+        age = now - float(r.get("ts", 0))
+        marker = _green("●") if age < 30 else (_yellow("●") if age < 120 else _red("●"))
+        name = str(r.get("name", "?")).ljust(width)
+        pid = r.get("pid", "?")
+        beats = r.get("beats", 0)
+        host = r.get("host", "?")
+        print(f"  {marker} {name}  pid={pid}  host={host}  beats={beats}  age={age:.1f}s")
+    return 0
+
+
 _COMMANDS = {
     "serve": _cmd_serve,
     "profiles": _cmd_profiles,
@@ -15608,6 +15648,11 @@ _COMMANDS = {
     # Speculative-decoding companions — drafts / MTP / Medusa / Eagle / adapters
     "companions":     _cmd_companions,
     "companion":      _cmd_companions,   # alias
+    # Body model — self-healing mesh + reproduction
+    "mend":           _cmd_mend,         # Llama-driven diagnoser cell
+    "genome":         _cmd_genome,       # heritable state: export/import/roll/list
+    "cells":          _cmd_cells,        # show the cell mesh — last beat per cell
+    "peers":          _cmd_cells,        # alias
 }
 
 
@@ -15658,6 +15703,9 @@ _SUBCOMMAND_GROUPS = [
     ("Self-awareness + healing", [
         ("self",      "Emit a compact summary of mlxs's own source, pipe-able into a system prompt (mlx self [tree|functions|full])"),
         ("diagnose",  "Capture / list / ask-server-about local errors (mlx diagnose capture -- <cmd>; diagnose ask <id>)"),
+        ("mend",      "Llama-driven diagnoser cell — reads failure tails, dispatches `mlx train code` with auto-revert"),
+        ("cells",     "Show the cell mesh — last heartbeat from every Cell-derived daemon (alias: peers)"),
+        ("genome",    "Heritable state — export / import / roll / list / diff / lineage of recipes+contexts+mind"),
     ]),
     ("Shared server + pools", [
         ("ensure-server", "Idempotent: start a serve process if none is running"),

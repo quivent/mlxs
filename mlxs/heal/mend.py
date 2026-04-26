@@ -252,7 +252,7 @@ def _seed_recipes() -> int:
     return len(seeds)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="mlx mend")
     ap.add_argument("--workspace", default=str(Path.cwd()),
                     help="Path Llama may edit during a mend run (default: cwd)")
@@ -260,7 +260,7 @@ def main() -> int:
                     help="Run one diagnostic cycle and exit (no daemon)")
     ap.add_argument("--seed", action="store_true",
                     help="Hand-seed the recipe library if empty, then exit")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if args.seed:
         n = _seed_recipes()

@@ -352,7 +352,7 @@ def diff_genomes(a_id: str, b_id: str, out_dir: Path | None = None) -> dict:
 
 # ─── CLI ──────────────────────────────────────────────────────────────────
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="mlx genome",
                                   description="Heritable state — export, import, list, diff.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -378,7 +378,7 @@ def main() -> int:
 
     sub.add_parser("lineage", help="Print lineage chain")
 
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if args.cmd == "export":
         out = export_genome(
