@@ -204,13 +204,36 @@ _BUDGET_THRESHOLDS = [(0.10, "green"), (0.25, "green"),
 _BUDGET_WINDOW = 131072
 
 
+def _parse_token_count(v) -> int:
+    """Tolerant parse of context-meta `tokens` — strings may carry "~2130",
+    "≈4k", "5,200", or arbitrary garbage; we want a clean int or 0.
+    """
+    if v is None:
+        return 0
+    if isinstance(v, int):
+        return v
+    s = str(v).strip().lstrip("~≈≃≅≂≄≜→⩰<>").strip().replace(",", "")
+    # Trailing 'k' / 'K' multipliers (e.g. "4k")
+    mult = 1
+    if s and s[-1] in ("k", "K"):
+        mult = 1000
+        s = s[:-1]
+    elif s and s[-1] in ("m", "M"):
+        mult = 1_000_000
+        s = s[:-1]
+    try:
+        return int(float(s) * mult)
+    except (ValueError, TypeError):
+        return 0
+
+
 def _cc_budget(stack: list[str]) -> dict:
     from mlxs.context import read_meta
     total = 0
     rows: list[str] = []
     for n in stack:
         m = read_meta(n)
-        t = int(m.get("tokens", 0) or 0)
+        t = _parse_token_count(m.get("tokens", 0))
         total += t
         rows.append(f"{n:36s}  {t:>7,} tok")
     pct = total / _BUDGET_WINDOW
@@ -934,7 +957,7 @@ def _draw_ctx_preview(win, stack: list[str], prev_scroll: int,
                          _cp(_C_DIM))
             return
         body_text = _build_system_prompt(stack)
-        total_tok = sum(int(read_meta(n).get("tokens", 0) or 0) for n in stack)
+        total_tok = sum(_parse_token_count(read_meta(n).get("tokens", 0)) for n in stack)
         title = f" composed stack  {total_tok:,} tok  {total_tok / _BUDGET_WINDOW * 100:.1f}% of 131K "
 
     wrapped = _render_markdown(body_text, prev_w)
