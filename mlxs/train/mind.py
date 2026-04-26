@@ -168,6 +168,34 @@ def observe_report(*, kind: str, target: str | None, path: str,
         pass
 
 
+class _Observe:
+    """Fluent namespace — `mind.observe.turn(...)` reads better than
+    `mind.observe_turn(...)`. Both still work; this is a thin proxy.
+
+    Use `from mlxs.train import mind` then `mind.observe.turn(...)`,
+    `mind.observe.session_start(...)`, `mind.observe.adapter(...)`, …
+    """
+    @staticmethod
+    def session_start(**kw): return observe_session_start(**kw)
+    @staticmethod
+    def session_end(**kw): return observe_session_end(**kw)
+    @staticmethod
+    def turn(**kw): return observe_turn(**kw)
+    @staticmethod
+    def adapter(**kw): return observe_adapter(**kw)
+    @staticmethod
+    def pattern(**kw): return observe_pattern(**kw)
+    @staticmethod
+    def hardware(snapshot): return observe_hardware(snapshot)
+    @staticmethod
+    def report(**kw): return observe_report(**kw)
+    @staticmethod
+    def reflection(**kw): return observe_reflection(**kw)
+
+
+observe = _Observe()
+
+
 def observe_reflection(*, text: str, session_id: str | None = None) -> None:
     try:
         with db.connect() as c:

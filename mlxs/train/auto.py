@@ -203,7 +203,7 @@ def _restore_snapshot(model, snapshot: dict) -> None:
 
 def run_session(cfg: AutoConfig) -> dict:
     """Run one autonomous session. Returns a summary dict."""
-    from . import learnings, awareness
+    from . import learnings, awareness, mind as M
     from .session import TrainSession
     from .signals import TurnSignals, metacog_score
     from .deltas import snapshot_lora, per_layer_delta, total_delta as sum_delta
@@ -293,6 +293,15 @@ def run_session(cfg: AutoConfig) -> dict:
     )
     hb.write()
     last_hb_ts = time.time()
+
+    # Persistent mind — every event lands as a structured row.
+    M.observe.session_start(
+        session_id=session_id, role="auto", target=cfg.target,
+        target_kind=cfg.target_kind,
+        model_alias=cfg.model_alias, model_repo=repo,
+        methods=cfg.methods,
+    )
+    M.observe.hardware(awareness.hardware_state())
 
     # Per-turn loop
     cache = make_prompt_cache(model)
@@ -411,6 +420,14 @@ def run_session(cfg: AutoConfig) -> dict:
             "action": rec.action, "skipped_reason": rec.skipped_reason,
             "ts": rec.ts, "model_alias": cfg.model_alias,
         })
+        # Mirror the same event into the structured mind DB.
+        M.observe.turn(
+            session_id=rec.session_id, turn_idx=rec.turn,
+            target=rec.target, method=rec.method, hp=rec.hp,
+            total_delta=rec.total_delta, metacog_n=rec.metacog_n,
+            shift=rec.shift, reward=rec.reward,
+            action=rec.action, skipped_reason=rec.skipped_reason,
+        )
 
         # Per-turn line
         a_color = _green if action == "kept" else (_red if action == "undo" else _yellow)
@@ -430,6 +447,12 @@ def run_session(cfg: AutoConfig) -> dict:
 
     hb.update(current={"turn": cfg.turns, "target": cfg.target})
     hb.complete("completed")
+    M.observe.session_end(
+        session_id=session_id, n_turns=cfg.turns,
+        n_kept=actions["kept"], n_undone=actions["undo"],
+        n_skipped=actions["skipped"], last_shift=last_shift,
+    )
+    M.reflect_method_winners()
     save_lora(model, run_dir / "adapter.safetensors")
 
     # Session summary
