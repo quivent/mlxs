@@ -14198,16 +14198,58 @@ def _cmd_train_from_cache(argv: list[str]) -> int:
     return 0
 
 
+_TRAIN_SUB_ALIASES = {
+    # Quick keys for everyday work — `mlx train s` instead of `mlx train scan`
+    "s":   "scan",     "scn": "scan",
+    "m":   "mind",
+    "a":   "aware",    "aw":  "aware",
+    "au":  "auto",
+    "t":   "test",
+    "i":   "inhabit",  "in":  "inhabit",
+    "c":   "choir",
+    "g":   "graph",
+    "e":   "evaluate-mind",  "ev":  "evaluate-mind",  "evaluate": "evaluate-mind",
+    "o":   "observatory",    "obs": "observatory",
+    "r":   "report",
+    "tm":  "teach-me",       "teach": "teach-me",
+    "d":   "drive",
+    "h":   "help",
+    "co":  "compare",        "cmp":   "compare",
+    "cv":  "converse",
+    "sh":  "shuffle",
+    "hd":  "heads",
+    "mr":  "merge",
+    "sp":  "spec",
+    "df":  "diff",
+    "cy":  "cycle",
+    "wt":  "watch",
+    "pl":  "pipeline",
+    "mds": "minds",
+    "op":  "operator",
+    "ld":  "live",
+    "pg":  "propagate-grid",  "grid": "propagate-grid",
+    "cp":  "corpus",
+    "ts":  "tree",
+    "dx":  "docs",
+    "st":  "status",
+    "sv":  "serve",
+}
+
+
 def _cmd_train_router(argv: list[str]) -> int:
     """Dispatch `mlx train apply|from-cache|live|report|minds|operator|...`.
 
     Bare `mlx train` (and `mlx train help`) renders the structured grouped
     help screen with the strange-loop banner — the CLI's table of contents.
     Back-compat: `mlx train apply` still works (legacy candidates-queue apply).
+    Short aliases (s = scan, m = mind, au = auto, …) resolved up front.
     """
     if not argv or argv[0] in ("help", "-h", "--help"):
         from mlxs.train._banner import help_command
         return help_command(argv[1:] if argv else [])
+    # Alias resolution
+    if argv and argv[0] in _TRAIN_SUB_ALIASES:
+        argv = [_TRAIN_SUB_ALIASES[argv[0]]] + argv[1:]
     if argv and argv[0] == "from-cache":
         return _cmd_train_from_cache(argv[1:])
     if argv and argv[0] == "live":
@@ -14300,6 +14342,12 @@ def _cmd_train_router(argv: list[str]) -> int:
     if argv and argv[0] == "drive":
         from mlxs.train.drive import _cmd_train_drive
         return _cmd_train_drive(argv[1:])
+    if argv and argv[0] == "tree":
+        from mlxs.train.tree import _cmd_train_tree
+        return _cmd_train_tree(argv[1:])
+    if argv and argv[0] == "docs":
+        from mlxs.train.docs import _cmd_train_docs
+        return _cmd_train_docs(argv[1:])
     # Fallthrough: existing apply-based train implementation
     return _cmd_train(argv)
 

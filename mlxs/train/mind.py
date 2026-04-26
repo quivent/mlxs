@@ -85,7 +85,8 @@ def observe_turn(*, session_id: str, turn_idx: int, target: str | None,
                  json.dumps(hp or {}, default=str),
                  float(total_delta), int(metacog_n),
                  None if shift is None else float(shift),
-                 float(reward), action, skipped_reason,
+                 None if reward is None else float(reward),
+                 action, skipped_reason,
                  json.dumps(extras or {}, default=str)),
             )
             c.commit()

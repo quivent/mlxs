@@ -18,7 +18,7 @@ class ImportSmokeTests(unittest.TestCase):
             propagate_grid, pipeline,
             awareness, aware,
             _banner, scan, corpus,
-            db, mind, cmd_mind, drive,
+            db, mind, cmd_mind, drive, tree, docs,
         )
 
     def test_all_methods_module(self) -> None:

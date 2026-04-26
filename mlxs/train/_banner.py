@@ -100,6 +100,8 @@ GROUPS = [
         ("test",          "104+ self-tests in 0.2s — `mlx train test`"),
         ("mind",           "the system's persistent memory (SQLite, embedded when compiled)"),
         ("corpus",         "dump the suite's surface as model-training corpus"),
+        ("tree",           "ASCII tree of commands + files + mind schema"),
+        ("docs",           "readable markdown manual"),
         ("help",           "this screen"),
     ]),
 ]
@@ -114,6 +116,7 @@ def render_help() -> str:
     lines.append("  mlx train <subcommand> [flags]    — run any of the below")
     lines.append("  mlx train help                    — this screen")
     lines.append("  mlx train test                    — verify the suite (0.2s)")
+    lines.append("  mlx train docs                    — readable manual (markdown)")
     lines.append("")
     for group_name, color, cmds in GROUPS:
         lines.append(_bold(color(group_name)))
@@ -121,11 +124,14 @@ def render_help() -> str:
         for cmd, desc in cmds:
             lines.append(f"  {color(cmd.ljust(width))}   {_dim(desc)}")
         lines.append("")
+    lines.append(_bold(_yellow("aliases")) +
+                 _dim("  (`s = scan`, `m = mind`, `au = auto`, `tm = teach-me`, `d = drive`, `dx = docs`, `ts = tree`, …)"))
+    lines.append("")
     lines.append(_dim("  Each subcommand has its own --help; every help screen has the same shape:"))
     lines.append(_dim("  Usage / Examples / Defaults / what-it-reads."))
     lines.append("")
     lines.append(_dim("  This help text is part of the corpus an operator-LoRA learns from."))
-    lines.append(_dim("  See `mlx train corpus --help` for how to dump it."))
+    lines.append(_dim("  See `mlx train corpus` to dump that, `mlx train docs` for the human manual."))
     return "\n".join(lines)
 
 
