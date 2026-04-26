@@ -15601,6 +15601,14 @@ def _cmd_body(argv: list[str]) -> int:
     return _body_main(argv)
 
 
+def _cmd_hoffy(argv: list[str]) -> int:
+    """Talk to Doug. `loops` scans the body for self-reference; `umbrella`
+    prints the five organizing struts; `mirror` checks doc/code drift; any
+    other input is a question for the Hofstadter persona."""
+    from mlxs.hoffy import main as _hoffy_main
+    return _hoffy_main(argv)
+
+
 def _cmd_cells(argv: list[str]) -> int:
     """Show the cell mesh, or run a Cell with apoptosis-aware restart.
 
@@ -15736,6 +15744,7 @@ _COMMANDS = {
     "fleet":          _cmd_fleet,        # 1000-redundancy bringup lattice
     "discover":       _cmd_discover,     # scan for unknown frameworks/models
     "body":           _cmd_body,         # start/stop/status the self-healing mesh
+    "hoffy":          _cmd_hoffy,        # talk to Doug, scan loops, see the umbrella
     # Aliases — short forms for muscle memory
     "fix":            _cmd_mend,         # alias: mend
     "find":           _cmd_discover,     # alias: discover
@@ -15746,6 +15755,9 @@ _COMMANDS = {
     "res":            _cmd_residue,      # alias: residue
     "gen":            _cmd_genome,       # alias: genome
     "dis":            _cmd_discover,     # alias: discover
+    "doug":           _cmd_hoffy,        # alias: hoffy
+    "hofstadter":     _cmd_hoffy,        # alias: hoffy (the formal one)
+    "hof":            _cmd_hoffy,        # alias: hoffy (the abbreviation)
 }
 
 
@@ -15806,6 +15818,7 @@ _SUBCOMMAND_GROUPS = [
         ("genome",    "Heritable state — export/import/roll/list/diff/lineage; `roll --distill`; push/pull twin-syncs (alias: gen)"),
         ("fleet",     "The 1000-redundancy bringup lattice — 10 × 10 × 10 (alias: redundancy, lattice)"),
         ("discover",  "Scan for what's actually here — every framework, every model, regardless of format (alias: find, scan, dis)"),
+        ("hoffy",     "Talk to Doug. `hoffy umbrella` prints the body's five struts; `hoffy loops` scans self-references; `hoffy <question>` asks (alias: doug, hof, hofstadter)"),
     ]),
     ("Shared server + pools", [
         ("ensure-server", "Idempotent: start a serve process if none is running"),
