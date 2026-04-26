@@ -87,6 +87,7 @@ GROUPS = [
         ("observatory",   "synthesis-by-tooling state dashboard"),
         ("report",        "lab-notebook from a run dir"),
         ("scan",          "laser scan: projects · models · datasets · adapters · runs"),
+        ("ask",           "one ask surface — natural-language → routed query"),
     ]),
     ("Meta",         _blue,    [
         ("teach-me",      "system tutors YOU on its own training history"),

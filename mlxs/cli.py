@@ -14233,6 +14233,7 @@ _TRAIN_SUB_ALIASES = {
     "dx":  "docs",
     "st":  "status",
     "sv":  "serve",
+    "ak":  "ask",       "?":   "ask",
 }
 
 
@@ -14348,6 +14349,9 @@ def _cmd_train_router(argv: list[str]) -> int:
     if argv and argv[0] == "docs":
         from mlxs.train.docs import _cmd_train_docs
         return _cmd_train_docs(argv[1:])
+    if argv and argv[0] in ("ask", "?"):
+        from mlxs.train.ask import _cmd_train_ask
+        return _cmd_train_ask(argv[1:])
     # Fallthrough: existing apply-based train implementation
     return _cmd_train(argv)
 
