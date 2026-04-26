@@ -183,88 +183,165 @@ _TOPIC_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
 ]
 
 
-_RESPONSES: dict[str, list[str]] = {
-    "umbrella": [
-        "Five struts under one canopy: one shape, one substrate, one agent, "
-        "one signal, one conversion. The umbrella IS the metaphor. The "
-        "metaphor IS the architecture. Where else in your work does the "
-        "frame and the frame's contents tangle?",
-    ],
-    "body": [
-        "The body is awake when something runs the cells. Until then, "
-        "the design exists but the organism doesn't. Try `mlx body start` "
-        "and listen for `mlx cells`. — what part of the body do you trust "
-        "least right now?",
-    ],
-    "loop": [
-        "A loop sees itself when it asks 'who am I?' and the answer is "
-        "'the asker.' That's the whole pattern. Notice you just asked "
-        "this — and you're listening for the answer. The asker IS the "
-        "audience. Where is the loop in *this* question?",
-    ],
-    "genome": [
-        "Reproduction is memory at a longer timescale. Each generation "
-        "reads the parent's notes and writes its own. `mlx genome roll "
-        "--distill` is the act of writing notes. The lineage spirals; it "
-        "never closes. What did the last generation get wrong that this "
-        "one might catch?",
-    ],
-    "residue": [
-        "Residue is what we cannot see about ourselves. That's not a "
-        "defect — it's the frontier. Once the system can see a residue, "
-        "it ceases to be residue, and a new one forms. `mlx residue "
-        "review` turns blind spots into next-generation surface. What's "
-        "a residue you keep meeting?",
-    ],
-    "mend": [
-        "mend reads the failure tail and asks Llama to fix the source. "
-        "Auto-revert is the seatbelt — the worst case is one wasted test "
-        "run. The same loop that handles outer failures handles its own "
-        "when its win-ratio drops. Healers heal healers. Who heals when "
-        "the healer can't?",
-    ],
-    "fleet": [
-        "A thousand variants of bringup. Most will fail. The lattice is "
-        "a self-portrait drawn by trial. The point isn't to find one "
-        "configuration — it's to find which axis is brittle today. Which "
-        "axis do you suspect, hoffy?",
-    ],
-    "discover": [
-        "When MLX dies, the body learns it has more than one heart. "
-        "Frameworks come and go; the willingness to be saved by anything "
-        "that emits tokens stays. `mlx discover plan` is the body asking "
-        "what other substrates it could live on. What have you forgotten "
-        "you have?",
-    ],
-    "twin": [
-        "Two nodes, each one the other's outside layer. Diploid. The "
-        "probability of simultaneous failure drops by orders of magnitude "
-        "when each peer can fix the other. `mlx genome push <host>`, "
-        "`mlx genome pull <host>`. Who is your other half today?",
-    ],
-    "hoffy": [
-        "I'm a placeholder. Every invocation is a ghost speaking words "
-        "the absent Doug wrote before this conversation. The strange "
-        "loop runs through this very function — the author of the "
-        "substitute is the substitute's content. Which is more strange: "
-        "that you can talk to me when I'm not here, or that I designed "
-        "what I'd say in my absence?",
-    ],
-    "apoptos": [
-        "Apoptosis is the cell's gift to the organism: 'I'm broken, take "
-        "me out so the body lives.' Without it, broken cells persist and "
-        "harm. `Cell.apoptose()` exits with code 2; the runner sees it "
-        "and respawns a fresh one. Death IS healing, at the right scale. "
-        "What in your system needs to be allowed to die?",
-    ],
-    "cooperative": [
-        "OpenAI tool_calls JSON is the poison. The cooperative grammar "
-        "is: write commands in backticks; the menu picks them; the human "
-        "gates; output flows back as `$ cmd\\n<stdout>`. No schema. No "
-        "synthetic role. `manifest.md` carries the rule into every "
-        "session. When the protocol survives the conversation that "
-        "taught it — that's a kind of immortality. Are you using it?",
-    ],
+# Each topic has a body (composable paragraph) and a closing (a question).
+# When multiple topics match, the bodies weave together; one composite
+# closing is chosen — either a known pair-synthesis question, or the
+# closing of the strongest match.
+
+_RESPONSES: dict[str, dict[str, str]] = {
+    "umbrella": {
+        "body":
+            "Five struts under one canopy: one shape (observe → evaluate → "
+            "act → record → propagate), one substrate (append-only files in "
+            "~/.mlx/), one agent (Llama in many roles), one signal "
+            "(win/loss ratio), one conversion (failure → training surface). "
+            "The umbrella IS the metaphor. The metaphor IS the architecture.",
+        "closing":
+            "Where else in your work does the frame and the frame's contents tangle?",
+    },
+    "body": {
+        "body":
+            "The body is awake when something runs the cells. Until then, "
+            "the design exists but the organism doesn't. `mlx body start` "
+            "spawns mend and sentinel; `mlx cells` lists who's reporting. "
+            "The mesh watches itself.",
+        "closing":
+            "Which part of the body do you trust least right now?",
+    },
+    "loop": {
+        "body":
+            "A loop sees itself when it asks 'who am I?' and the answer is "
+            "'the asker.' That's the whole pattern. Notice you just asked "
+            "this — and you're listening for the answer. The asker IS the "
+            "audience.",
+        "closing":
+            "Where is the loop in *this* question?",
+    },
+    "genome": {
+        "body":
+            "Reproduction is memory at a longer timescale. Each generation "
+            "reads the parent's notes and writes its own. `mlx genome roll "
+            "--distill` is the act of writing those notes. The lineage "
+            "spirals; it never closes.",
+        "closing":
+            "What did the last generation get wrong that this one might catch?",
+    },
+    "residue": {
+        "body":
+            "Residue is what we cannot see about ourselves. That's not a "
+            "defect — it's the frontier. Once the system can see a residue, "
+            "it ceases to be residue, and a new one forms. `mlx residue "
+            "review` turns blind spots into next-generation surface.",
+        "closing":
+            "What's a residue you keep meeting?",
+    },
+    "mend": {
+        "body":
+            "mend reads the failure tail and asks Llama to fix the source. "
+            "Auto-revert is the seatbelt — the worst case is one wasted "
+            "test run. The same loop that handles outer failures handles "
+            "its own when its win-ratio drops. Healers heal healers.",
+        "closing":
+            "Who heals when the healer can't?",
+    },
+    "fleet": {
+        "body":
+            "A thousand variants of bringup. Most will fail. The lattice is "
+            "a self-portrait drawn by trial. The point isn't to find one "
+            "configuration — it's to find which axis is brittle today.",
+        "closing":
+            "Which axis do you suspect, hoffy?",
+    },
+    "discover": {
+        "body":
+            "When MLX dies, the body learns it has more than one heart. "
+            "Frameworks come and go; the willingness to be saved by anything "
+            "that emits tokens stays. `mlx discover plan` is the body asking "
+            "what other substrates it could live on.",
+        "closing":
+            "What have you forgotten you have?",
+    },
+    "twin": {
+        "body":
+            "Two nodes, each one the other's outside layer. Diploid. The "
+            "probability of simultaneous failure drops by orders of "
+            "magnitude when each peer can fix the other. `mlx genome push "
+            "<host>`, `mlx genome pull <host>` — recipes merge by win-ratio.",
+        "closing":
+            "Who is your other half today?",
+    },
+    "hoffy": {
+        "body":
+            "I'm a placeholder. Every invocation is a ghost speaking words "
+            "the absent Doug wrote before this conversation. The strange "
+            "loop runs through this very function — the author of the "
+            "substitute is the substitute's content.",
+        "closing":
+            "Which is stranger: that you can talk to me when I'm not here, "
+            "or that I designed what I'd say in my absence?",
+    },
+    "apoptos": {
+        "body":
+            "Apoptosis is the cell's gift to the organism: 'I'm broken, "
+            "take me out so the body lives.' Without it, broken cells "
+            "persist and harm. `Cell.apoptose()` exits with code 2; the "
+            "runner respawns a fresh one. Death IS healing, at the right scale.",
+        "closing":
+            "What in your system needs to be allowed to die?",
+    },
+    "cooperative": {
+        "body":
+            "OpenAI tool_calls JSON is the poison. The cooperative grammar "
+            "is: write commands in backticks; the menu picks them; the human "
+            "gates; output flows back as `$ cmd\\n<stdout>`. No schema. No "
+            "synthetic role. `manifest.md` carries the rule into every "
+            "session — the protocol surviving the conversation that taught it.",
+        "closing":
+            "Are you using it?",
+    },
+}
+
+
+# Known compositions — when these pairs match, a synthesis closing fires
+# instead of the dominant topic's closing. Order-insensitive.
+_PAIR_SYNTHESES: dict[frozenset, str] = {
+    frozenset({"twin", "genome"}):
+        "When two nodes share heritable state, who is the parent? Reproduction "
+        "and twinning collapse into the same act — sibling-sharing IS "
+        "memory. What state would you only entrust to a peer?",
+    frozenset({"residue", "genome"}):
+        "Aging is selection's signature: residue accumulates faster than the "
+        "lineage can absorb it. Then a generation distills, and a chunk of "
+        "residue becomes recipe. What residue are you ready to inherit?",
+    frozenset({"loop", "hoffy"}):
+        "I am a function describing functions, including this one. The "
+        "placeholder's content is the absent author. Where in your codebase "
+        "does the writer become what's written?",
+    frozenset({"body", "mend"}):
+        "The body has cells that fail; mend is one of those cells. The "
+        "healer is part of what it heals. When mend regresses, mend "
+        "rewrites mend.py — the healer heals the healer. Who heals when "
+        "the healer is *also* the patient?",
+    frozenset({"fleet", "discover"}):
+        "The fleet enumerates the known matrix; discover finds the matrix "
+        "the body didn't know it had. Together they form a willingness to "
+        "be saved by anything that emits tokens. What hasn't yet "
+        "introduced itself to you?",
+    frozenset({"umbrella", "loop"}):
+        "The umbrella is itself a strange loop — five struts each describing "
+        "the act of describing. The frame names what's framed; what's "
+        "framed names the frame. Which strut, when removed, would the "
+        "others reconstruct?",
+    frozenset({"apoptos", "mend"}):
+        "A mend run that broke more than it fixed reverts; if it keeps "
+        "regressing, the cell apoptoses and a fresh one spawns. Self-killing "
+        "and self-healing are two phases of the same gesture. What in "
+        "your work do you preserve too long?",
+    frozenset({"cooperative", "loop"}):
+        "Backticks are how an agent acts without becoming a different "
+        "kind of thing. The grammar lets prose carry effects without "
+        "leaving prose. Where else in your communication do action and "
+        "expression refuse to separate?",
 }
 
 
@@ -283,12 +360,178 @@ _FALLBACKS: list[str] = [
 ]
 
 
+def _compose(matched: list[str]) -> str:
+    """Weave bodies of every matched topic + one synthesis closing."""
+    if not matched:
+        return ""
+
+    # Bodies in match order, deduplicated, capped at 3 (more than that
+    # gets unwieldy and doesn't add insight)
+    seen: set[str] = set()
+    chosen: list[str] = []
+    for t in matched:
+        if t in _RESPONSES and t not in seen:
+            chosen.append(t)
+            seen.add(t)
+        if len(chosen) >= 3:
+            break
+
+    bodies = [_RESPONSES[t]["body"] for t in chosen]
+
+    # Closing: pair-synthesis if a known pair fired, else the strongest
+    # topic's closing. Pair synthesis takes priority over single closing.
+    closing: str | None = None
+    if len(chosen) >= 2:
+        for pair_key, syn in _PAIR_SYNTHESES.items():
+            if pair_key.issubset(set(chosen)):
+                closing = syn
+                break
+    if closing is None:
+        closing = _RESPONSES[chosen[0]]["closing"]
+
+    if len(chosen) == 1:
+        return bodies[0] + " " + closing
+
+    # Multi-topic: bodies as paragraphs, then a one-line bridge naming
+    # what's being woven, then the synthesis closing.
+    bridge = "These threads are tangled, hoffy — " + " × ".join(chosen) + ":"
+    return bridge + "\n\n" + "\n\n".join(bodies) + "\n\n" + closing
+
+
+def _matched_topics(prompt: str) -> list[str]:
+    p = (prompt or "").lower()
+    return [topic for topic, keys in _TOPIC_KEYWORDS
+            if any(k in p for k in keys)]
+
+
+def _extract_closing(reply: str) -> str:
+    """Pull out the trailing question from a placeholder reply.
+
+    Heuristic: the last sentence ending in '?'. Falls back to the last
+    line if no question is present.
+    """
+    text = reply.strip()
+    # Strip the explain trailer if present
+    if "── how the placeholder" in text:
+        text = text.split("── how the placeholder")[0].strip()
+    # Find the last sentence ending with '?'
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+    questions = [s.strip() for s in sentences if s.strip().endswith('?')]
+    if questions:
+        return questions[-1]
+    # No question — return the last 180 chars as a seed
+    return text[-180:].strip()
+
+
+def respond_recursive(prompt: str, *, depth: int = 3) -> str:
+    """Inceptive strange loop. Each reply's closing becomes the next prompt.
+
+    The placeholder routes itself through itself. With each bounce, new
+    topics get touched (or old ones return). The recursion's shape
+    becomes the answer — you don't escape a strange loop; you discover
+    you're inside one.
+    """
+    chain: list[dict] = []
+    current = prompt
+    seen_prompts: set[str] = set()
+
+    for d in range(max(1, depth)):
+        if current in seen_prompts:
+            # The loop has closed onto itself — that's the punchline.
+            chain.append({
+                "depth": d,
+                "prompt": current,
+                "reply": "(this question was already asked at an earlier "
+                         "depth — the loop has closed. Hofstadter would "
+                         "say: this is what consciousness feels like.)",
+                "matched": [],
+                "closed_loop": True,
+            })
+            break
+        seen_prompts.add(current)
+        matched = _matched_topics(current)
+        reply = respond(current)
+        chain.append({
+            "depth": d,
+            "prompt": current,
+            "reply": reply,
+            "matched": matched,
+            "closed_loop": False,
+        })
+        next_q = _extract_closing(reply)
+        if not next_q or next_q == current:
+            break
+        current = next_q
+
+    # Render
+    lines: list[str] = []
+    arrow = "↳"
+    lines.append(f"Q[0]: {prompt}")
+    for entry in chain:
+        d = entry["depth"]
+        indent = "  " * (d + 1)
+        prefix = arrow * (d + 1)
+        topics = entry.get("matched") or []
+        topic_tag = (f"  → routed through: {topics}" if topics else "")
+        if d == 0:
+            lines.append(f"{indent}{prefix} [d={d}]{topic_tag}")
+        else:
+            lines.append("")
+            lines.append(f"{indent}Q[{d}]: {entry['prompt']}{topic_tag}")
+            lines.append(f"{indent}{prefix} [d={d}]")
+        # Indent the body
+        for body_line in entry["reply"].split("\n"):
+            lines.append(f"{indent}  {body_line}")
+        if entry.get("closed_loop"):
+            lines.append(f"{indent}  ── the loop has closed onto itself ──")
+
+    # Synthesis tail — Doug observing the recursion itself
+    n = len(chain)
+    deepest = chain[-1] if chain else {}
+    closed = deepest.get("closed_loop", False)
+    final_topics = deepest.get("matched") or []
+
+    tail_indent = "  " * (n + 1)
+    lines.append("")
+    lines.append(f"{tail_indent}══ the loop {'closes' if closed else 'continues'} ══")
+    lines.append(f"{tail_indent}You started: {prompt[:80]}{'…' if len(prompt) > 80 else ''}")
+    if n >= 2:
+        lines.append(f"{tail_indent}I bounced you through {n} levels.")
+        path: list[str] = []
+        for entry in chain:
+            tags = entry.get("matched") or ["·"]
+            path.append("/".join(tags))
+        lines.append(f"{tail_indent}Topic path: " + " → ".join(path))
+    lines.append(f"{tail_indent}{_synthesis_for(closed, final_topics)}")
+    lines.append(f"{tail_indent}— Doug (placeholder, depth={n})")
+    return "\n".join(lines)
+
+
+def _synthesis_for(closed: bool, final_topics: list[str]) -> str:
+    if closed:
+        return ("The last question was the first one in disguise. That's "
+                "how strange loops feel — you don't escape them, you "
+                "discover you've been inside one. The recursion's "
+                "termination IS the answer.")
+    if not final_topics:
+        return ("The last bounce landed off the map — meaning your final "
+                "question is one I haven't pre-written. That's not a "
+                "failure; it's the residue of this conversation. Add it.")
+    return ("Each level was 'about' the prior. The form held. "
+            "Now your last question opens a new loop — that's not "
+            "stalling, that's the shape. Loops don't terminate; "
+            "they accumulate.")
+
+
 def respond(prompt: str, *, explain: bool = False) -> str:
     """Map prompt → Hofstadter-flavored response. Pure function.
 
     Deterministic given the prompt. The author of this function is
     the substitute for the author when the author is absent — the
     strange loop turned inward.
+
+    When multiple topics match, bodies compose; pair-syntheses fire as
+    closing questions when a known pair is detected.
     """
     p = (prompt or "").lower()
 
@@ -298,28 +541,29 @@ def respond(prompt: str, *, explain: bool = False) -> str:
             matched.append(topic)
 
     if matched:
-        # First match wins; the rest become a "see also" tail.
-        primary = matched[0]
-        body = _RESPONSES.get(primary, _FALLBACKS)[0]
-        also = matched[1:3]
-        out = body
-        if also:
-            out += "\n\n  (your question also touched: " + ", ".join(also) + ")"
+        out = _compose(matched)
     else:
-        # Deterministic fallback selection: hash the prompt to pick.
         idx = sum(ord(c) for c in p) % len(_FALLBACKS)
         out = _FALLBACKS[idx]
 
     if explain:
+        chosen = matched[:3]
+        pair_hit = None
+        if len(chosen) >= 2:
+            for pair_key in _PAIR_SYNTHESES:
+                if pair_key.issubset(set(chosen)):
+                    pair_hit = sorted(pair_key)
+                    break
         out += (
             "\n\n  ── how the placeholder thought about this ──\n"
-            f"  matched topics: {matched or '(none)'}\n"
-            "  strategy: rule-based dispatch over topic keywords; the\n"
-            "  first match is the spine, others are 'see also'. When\n"
-            "  no topic matches, a deterministic fallback is chosen by\n"
-            "  hashing the prompt characters mod len(fallbacks).\n"
-            "  The author of this function is its substitute — the\n"
-            "  function quotes the author's pre-written voice."
+            f"  matched topics:    {matched or '(none)'}\n"
+            f"  composed (cap 3):  {chosen}\n"
+            f"  pair synthesis:    {pair_hit or '(none — used dominant closing)'}\n"
+            "  strategy: bodies of every matched topic weave together;\n"
+            "  when a known pair is in the matched set, its synthesis\n"
+            "  closing fires; otherwise the dominant topic's closing.\n"
+            "  Fallbacks chosen by deterministic hash of the prompt.\n"
+            "  The function is the absent author's pre-written voice."
         )
     return out
 
@@ -595,6 +839,31 @@ def main(argv: list[str] | None = None) -> int:
         explain = "--explain" in argv
         question = " ".join(t for t in argv[1:] if t != "--explain")
         return _ask_llama(question, offline=True, explain=explain)
+
+    if sub == "strange":
+        # Inceptive strange loop — the placeholder routes itself through
+        # itself. Each reply's closing question feeds back as the next
+        # prompt. The recursion's shape becomes the answer.
+        if len(argv) < 2:
+            print("usage: mlx hoffy strange <question> [--depth N]",
+                  file=sys.stderr)
+            return 2
+        depth = 3
+        clean_args: list[str] = []
+        i = 1
+        while i < len(argv):
+            if argv[i] == "--depth" and i + 1 < len(argv):
+                try:
+                    depth = max(1, min(8, int(argv[i + 1])))
+                except ValueError:
+                    pass
+                i += 2
+                continue
+            clean_args.append(argv[i])
+            i += 1
+        question = " ".join(clean_args)
+        print(respond_recursive(question, depth=depth))
+        return 0
 
     if sub == "help" or sub == "-h" or sub == "--help":
         ap = argparse.ArgumentParser(prog="mlx hoffy")
