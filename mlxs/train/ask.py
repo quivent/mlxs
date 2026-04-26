@@ -185,15 +185,31 @@ def classify(question: str) -> tuple[list[str] | None, str | None]:
 _DEFAULT_PROBE_PORTS = (8080, 8081, 8083, 8085, 8086, 8087, 8088, 8090)
 
 
-def _server_reachable(url: str, timeout: float = 2.0) -> bool:
-    """Quick GET to /v1/models — anything <500 means a server is alive."""
+def _server_reachable(url: str, timeout: float = 2.0,
+                      *, require_openai_shape: bool = True) -> bool:
+    """Probe /v1/models. Returns True only if the response looks like an
+    OpenAI-style chat endpoint (HTTP 200 with valid JSON body containing a
+    'data' or 'object' field). Any HTTP server with the right URL space
+    will match — otherwise we'd grab generic 404 pages and call them
+    'a serve'.
+
+    Pass `require_openai_shape=False` for the loose check (any HTTP).
+    """
+    full = url.rstrip("/") + "/v1/models"
     try:
-        urllib.request.urlopen(url.rstrip("/") + "/v1/models",
-                               timeout=timeout)
-        return True
+        with urllib.request.urlopen(full, timeout=timeout) as r:
+            if not require_openai_shape:
+                return True
+            body = r.read().decode("utf-8", errors="replace")[:8192]
+            try:
+                payload = json.loads(body)
+            except json.JSONDecodeError:
+                return False
+            return isinstance(payload, dict) and (
+                "data" in payload or "object" in payload
+            )
     except urllib.error.HTTPError:
-        # 4xx still means a server is there
-        return True
+        return False
     except Exception:
         return False
 
