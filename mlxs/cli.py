@@ -15759,12 +15759,18 @@ _SUBCOMMAND_GROUPS = [
         ("train-candidates", "Queue turns with DA above threshold to ~/.mlx/candidates.jsonl"),
         ("train",            "Training runner (subs: live | auto | teach-me | pipeline | propagate-grid | aware | minds | operator | observatory | status | spec | diff | inhabit | compare | choir | converse | shuffle | heads | graph | merge | cycle | evaluate-mind | serve | watch | report | test)"),
     ]),
-    ("Self-awareness + healing", [
+    ("Self-awareness", [
         ("self",      "Emit a compact summary of mlxs's own source, pipe-able into a system prompt (mlx self [tree|functions|full])"),
         ("diagnose",  "Capture / list / ask-server-about local errors (mlx diagnose capture -- <cmd>; diagnose ask <id>)"),
-        ("mend",      "Llama-driven diagnoser cell — reads failure tails, dispatches `mlx train code` with auto-revert"),
-        ("cells",     "Show the cell mesh — last heartbeat from every Cell-derived daemon (alias: peers)"),
-        ("genome",    "Heritable state — export / import / roll / list / diff / lineage of recipes+contexts+mind"),
+    ]),
+    ("Body model — self-healing mesh", [
+        ("cells",     "Show the cell mesh; `cells run <module>` runs a Cell with apoptosis-aware backoff-restart (alias: peers)"),
+        ("mend",      "Llama-driven diagnoser cell — reads failure tails, dispatches `mlx train code` with auto-revert; --debate for proposer/critic"),
+        ("preflight", "Probe a model's safetensors/config BEFORE load — catches format mismatch, missing shards, wrong dtype"),
+        ("residue",   "The Godel residue — what mlxs cannot yet self-fix; `residue review` asks Llama to propose new capabilities"),
+        ("genome",    "Heritable state — export/import/roll/list/diff/lineage; `roll --distill` Llama-distills a sharper generation; push/pull twin-syncs over ssh"),
+        ("fleet",     "The 1000-redundancy bringup lattice — 10 mlxs × 10 startup × 10 model variants; survivors / best / residue subcommands"),
+        ("discover",  "Scan for what's actually here — every framework on the host, every model artifact on disk, regardless of format. The body reaching outside its known substrate"),
     ]),
     ("Shared server + pools", [
         ("ensure-server", "Idempotent: start a serve process if none is running"),
