@@ -67,22 +67,54 @@ def reset_history() -> None:
 
 # ─── Bandit warm-start ────────────────────────────────────────────────────
 
-def warm_start_for(target: str) -> dict[str, tuple[int, float]]:
+def warm_start_for(target: str, *, blend_general: bool = True,
+                   general_weight: float = 0.3) -> dict[str, tuple[int, float]]:
     """Aggregate prior history into (method → (n_pulls, sum_reward)) for warm-start.
 
-    Selection rule: turns whose `target` matches exactly. (A future variant
-    could blend in same-domain or same-registry turns at lower weight.)
+    Two-tier prior:
+      - exact-match: full weight (rows where target matches exactly)
+      - general: scaled by `general_weight` (every other turn)
+
+    The blend lets a new mind-target start with informed priors from
+    sessions on OTHER targets — `gradient_lora` consistently wins on
+    other minds → this mind's bandit weighs that into its initial
+    selection. Set `blend_general=False` to recover strict exact-match.
     """
-    by_method: dict[str, list[float]] = defaultdict(list)
-    for r in read_history():
-        if r.get("target") != target:
-            continue
+    history = read_history()
+    by_method_target: dict[str, list[float]] = defaultdict(list)
+    by_method_other: dict[str, list[float]] = defaultdict(list)
+    for r in history:
         method = r.get("method")
         reward = r.get("reward")
         if method is None or reward is None:
             continue
-        by_method[method].append(float(reward))
-    return {m: (len(rs), sum(rs)) for m, rs in by_method.items()}
+        if r.get("target") == target:
+            by_method_target[method].append(float(reward))
+        elif blend_general and target:
+            by_method_other[method].append(float(reward))
+
+    out: dict[str, tuple[int, float]] = {}
+    methods = set(by_method_target) | set(by_method_other)
+    for m in methods:
+        ts = by_method_target.get(m, [])
+        os_ = by_method_other.get(m, [])
+        n_t = len(ts)
+        s_t = sum(ts)
+        if blend_general and os_:
+            # Down-weight general history.
+            eff_n = n_t + int(round(general_weight * len(os_)))
+            eff_s = s_t + general_weight * sum(os_)
+        else:
+            eff_n = n_t
+            eff_s = s_t
+        if eff_n > 0:
+            out[m] = (eff_n, eff_s)
+    return out
+
+
+def warm_start_strict(target: str) -> dict[str, tuple[int, float]]:
+    """Old behavior — exact target match only. Useful for diagnostics."""
+    return warm_start_for(target, blend_general=False)
 
 
 # ─── Pattern detection ────────────────────────────────────────────────────

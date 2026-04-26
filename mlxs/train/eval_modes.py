@@ -114,14 +114,17 @@ def _zscore(values: list[float]) -> list[float]:
 
 
 def composite_score(response: str, target_text: str, *, model=None, tokenizer=None,
-                    available_modes: list[str] | None = None) -> float:
-    """Average of bigram + marker + (embedding if model provided), in z-score space.
+                    available_modes: list[str] | None = None,
+                    use_judge: bool = False) -> float:
+    """Average of all signals available given (response, target, model?).
 
-    Composite is a single response's score; comparing to base requires
-    calling this on each side and diffing the means.
+    `use_judge=True` adds the LLM-judge — a generation per response, slow
+    but a meaningfully different signal from bigram / marker / embedding.
     """
     modes = available_modes or (
-        ["bigram", "marker"] + (["embedding"] if model is not None else [])
+        ["bigram", "marker"] +
+        (["embedding"] if model is not None else []) +
+        (["judge"] if (use_judge and model is not None) else [])
     )
     parts: list[float] = []
     if "bigram" in modes:
@@ -130,9 +133,10 @@ def composite_score(response: str, target_text: str, *, model=None, tokenizer=No
         parts.append(marker_score(response, target_text))
     if "embedding" in modes and model is not None and tokenizer is not None:
         parts.append(embedding_score(response, target_text, model=model, tokenizer=tokenizer))
+    if "judge" in modes and model is not None and tokenizer is not None:
+        parts.append(judge_score(response, target_text, model=model, tokenizer=tokenizer))
     if not parts:
         return 0.0
-    # No reference for z-scoring within one call; just mean.
     return sum(parts) / len(parts)
 
 
@@ -153,6 +157,10 @@ def score_many(responses: list[str], target_text: str, *,
             if model is None or tokenizer is None:
                 raise RuntimeError("embedding mode requires --model + tokenizer in scope")
             scores.append(embedding_score(r, target_text, model=model, tokenizer=tokenizer))
+        elif mode == "judge":
+            if model is None or tokenizer is None:
+                raise RuntimeError("judge mode requires --model + tokenizer in scope")
+            scores.append(judge_score(r, target_text, model=model, tokenizer=tokenizer))
         elif mode == "composite":
             scores.append(composite_score(
                 r, target_text, model=model, tokenizer=tokenizer,
@@ -169,4 +177,58 @@ def score_many(responses: list[str], target_text: str, *,
     }
 
 
-AVAILABLE_MODES = ("bigram", "marker", "embedding", "composite")
+AVAILABLE_MODES = ("bigram", "marker", "embedding", "judge", "composite")
+
+
+# ─── LLM-judge ────────────────────────────────────────────────────────────
+
+_JUDGE_PROMPT_TEMPLATE = """You will rate how closely a RESPONSE matches a TARGET voice's style.
+Respond with a single integer 0..10 and nothing else.
+
+TARGET VOICE EXAMPLE:
+{target}
+
+RESPONSE TO RATE:
+{response}
+
+Rating (0..10):"""
+
+
+def _parse_first_integer(text: str) -> int | None:
+    """Extract the first integer 0..10 from `text`."""
+    import re
+    m = re.search(r"\b(10|[0-9])\b", text)
+    if m:
+        try:
+            n = int(m.group(1))
+            return max(0, min(10, n))
+        except ValueError:
+            return None
+    return None
+
+
+def judge_score(response: str, target_text: str, *,
+                model, tokenizer, max_tokens: int = 16,
+                target_chars: int = 1500, response_chars: int = 800) -> float:
+    """Ask the loaded model to rate this response's voice match. Returns 0..1.
+
+    Cheap because we only need one short generation. Caveat: the model
+    you're judging IS the model doing the rating; biases are baked in.
+    Use as ONE signal among several (composite mode).
+    """
+    if not response or not target_text:
+        return 0.0
+    from .inhabit import _gen
+    prompt = _JUDGE_PROMPT_TEMPLATE.format(
+        target=target_text[:target_chars],
+        response=response[:response_chars],
+    )
+    try:
+        text, _, _ = _gen(model, tokenizer, prompt, system=None,
+                          max_tokens=max_tokens, temperature=0.0)
+    except Exception:
+        return 0.0
+    n = _parse_first_integer(text)
+    if n is None:
+        return 0.0
+    return n / 10.0

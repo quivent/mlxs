@@ -94,13 +94,14 @@ class LearningsTests(unittest.TestCase):
             "session_id": "s1", "turn": 9, "target": "beta",
             "method": "gradient_lora", "reward": 0.9, "action": "kept",
         })
-        warm = self.learnings.warm_start_for("alpha")
+        # Strict mode = only exact-target rows (the old behavior).
+        warm = self.learnings.warm_start_strict("alpha")
         self.assertIn("gradient_lora", warm)
         n, s = warm["gradient_lora"]
         self.assertEqual(n, 3)
         self.assertAlmostEqual(s, 0.6)
         # beta entries don't leak in
-        warm_beta = self.learnings.warm_start_for("beta")
+        warm_beta = self.learnings.warm_start_strict("beta")
         self.assertEqual(warm_beta["gradient_lora"], (1, 0.9))
 
     def test_detect_patterns_empty(self) -> None:

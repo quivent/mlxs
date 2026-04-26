@@ -210,10 +210,15 @@ def _cmd_train_teach(argv: list[str]) -> int:
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--limit", type=int, default=0,
                     help="Only consider the most recent N turns of history")
+    ap.add_argument("--explain", default=None,
+                    help="Walk through ONE method using real history examples (no quiz)")
     args = ap.parse_args(argv)
     if args.help:
         _print_help()
         return 0
+
+    if args.explain:
+        return _cmd_train_explain_method(args.explain, target=args.target)
 
     curriculum = _load_curriculum(
         target=args.target,
@@ -270,5 +275,94 @@ def _print_help() -> None:
     print("  mlx train teach-me                          quiz on recent turns")
     print("  mlx train teach-me --target hofstadter      only that target's turns")
     print("  mlx train teach-me --rounds 20 --min-metacog 2")
+    print("  mlx train teach-me --explain wave           walk through one method's behavior")
     print()
     print(_dim("  reads ~/.mlx/train/auto/history.jsonl — run `mlx train auto …` first."))
+
+
+# ─── explain mode (walk through one method) ───────────────────────────────
+
+def _cmd_train_explain_method(method_name: str, *, target: str | None = None) -> int:
+    """Show the user every detail of one method's track record."""
+    from . import learnings
+    from .methods import has_method, get_method
+    if not has_method(method_name):
+        print(_red(f"unknown method: {method_name}"), file=sys.stderr)
+        return 1
+
+    history = learnings.read_history()
+    rows = [r for r in history if r.get("method") == method_name]
+    if target:
+        rows = [r for r in rows if r.get("target") == target]
+    if not rows:
+        scope = f"target='{target}', " if target else ""
+        print(_red(f"no history for {scope}method='{method_name}'"), file=sys.stderr)
+        return 1
+
+    rewards = [float(r["reward"]) for r in rows if r.get("reward") is not None]
+    n = len(rewards)
+    mu = sum(rewards) / n if n else 0.0
+    actions = Counter(r.get("action", "?") for r in rows)
+    targets = Counter(r.get("target", "?") for r in rows)
+    method = get_method(method_name)
+
+    print(_bold(_yellow(f"══ Method walkthrough: {method_name} ══")))
+    print()
+    print(_bold("  what it does"))
+    print(f"    {method.description}")
+    print()
+    print(_bold("  how it's been used so far"))
+    print(f"    {n} turns total · mean reward {mu:+.4f}")
+    print(f"    actions: " +
+          ", ".join(f"{k}={v}" for k, v in actions.items()))
+    if len(targets) > 1:
+        print(f"    targets: " + ", ".join(f"{k}({v})" for k, v in targets.most_common(8)))
+    print()
+
+    # Three best-reward examples
+    rows_sorted = sorted(
+        [r for r in rows if r.get("reward") is not None],
+        key=lambda r: -float(r["reward"]),
+    )
+    if rows_sorted:
+        print(_bold("  three top-reward examples"))
+        for ex in rows_sorted[:3]:
+            print(f"    target={ex.get('target')}  reward={float(ex['reward']):+.3f}  "
+                  f"metacog={ex.get('metacog_n', 0)}  Δ={ex.get('total_delta', 0):.2e}  "
+                  f"action={ex.get('action', '?')}")
+            prompt = ex.get("prompt") or "(prompt not recorded)"
+            print(f"      prompt: {prompt[:100]}")
+        print()
+
+    # Three worst examples
+    if rows_sorted:
+        print(_bold("  three worst-reward examples"))
+        for ex in rows_sorted[-3:]:
+            print(f"    target={ex.get('target')}  reward={float(ex['reward']):+.3f}  "
+                  f"metacog={ex.get('metacog_n', 0)}  action={ex.get('action', '?')}")
+        print()
+
+    # Most-used hp combos
+    hp_signature = Counter()
+    for r in rows:
+        hp = r.get("hp", {})
+        # Pick the 3 most identifying hp keys for this method
+        keys = [k for k in method.hp.keys() if k in hp][:3]
+        sig = " ".join(f"{k}={hp.get(k)}" for k in keys)
+        if sig:
+            hp_signature[sig] += 1
+    if hp_signature:
+        print(_bold("  most-frequent hp signatures (top 5)"))
+        for sig, cnt in hp_signature.most_common(5):
+            print(f"    {sig:48s}  ×{cnt}")
+        print()
+
+    # Recommendation
+    print(_bold("  recommendation"))
+    if mu > 0.05:
+        print(_green(f"    👍 keeps producing positive shifts on these targets — keep using it"))
+    elif mu > -0.05:
+        print(_yellow(f"    ⚠️  weak signal so far — try a different hp combination or eval mode"))
+    else:
+        print(_red(f"    🛑 consistently negative — this method may be wrong for these targets"))
+    return 0
