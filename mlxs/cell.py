@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -33,6 +34,29 @@ def _ensure_dir() -> None:
 
 def _now() -> float:
     return time.time()
+
+
+def emit_beat(name: str, **extra: Any) -> None:
+    """Append one heartbeat line for `name` into the cell mesh.
+
+    Free function so non-Cell-class daemons (watchdog, heartbeat) can join
+    the mesh by adding one call per loop iteration. Cell.heartbeat() is
+    the OO entry point; this is the procedural one.
+    """
+    _ensure_dir()
+    line = {
+        "name": name,
+        "pid": os.getpid(),
+        "host": socket.gethostname(),
+        "ts": _now(),
+        **extra,
+    }
+    path = CELL_DIR / f"{name}.jsonl"
+    try:
+        with path.open("a") as f:
+            f.write(json.dumps(line) + "\n")
+    except OSError:
+        pass
 
 
 class Cell:
@@ -64,21 +88,10 @@ class Cell:
 
     def heartbeat(self, **extra: Any) -> None:
         """Append one heartbeat line. Readers tail the last."""
-        _ensure_dir()
-        line = {
-            "name": self.name,
-            "pid": os.getpid(),
-            "host": socket.gethostname(),
-            "ts": _now(),
-            "uptime": _now() - self._started,
-            "beats": self._beats_emitted,
-            **extra,
-        }
-        try:
-            with self.heartbeat_path.open("a") as f:
-                f.write(json.dumps(line) + "\n")
-        except OSError:
-            pass
+        emit_beat(self.name,
+                  uptime=_now() - self._started,
+                  beats=self._beats_emitted,
+                  **extra)
         self._beats_emitted += 1
 
     # ─── Self-repair (override) ───────────────────────────────────────────
@@ -159,3 +172,117 @@ class Cell:
 
             self.heartbeat()
             time.sleep(self.heartbeat_interval)
+
+
+# ─── Apoptosis-aware launcher ─────────────────────────────────────────────
+
+class CellRunner:
+    """Run a Cell module as a child process; restart on apoptosis with
+    cumulative-failure backoff. Without this, exit(2) would just be death.
+
+    Usage:
+        runner = CellRunner("mlxs.heal.mend", args=["--workspace", "."])
+        sys.exit(runner.run())
+    """
+
+    BACKOFF_SCHEDULE = (1, 5, 30, 120)
+    QUARANTINE_AFTER = 5
+    QUARANTINE_WINDOW = 60.0
+
+    def __init__(self, target: str, *, args: list[str] | None = None) -> None:
+        self.target = target
+        self.args = args or []
+        _ensure_dir()
+        safe = target.replace(".", "_").replace("-", "_")
+        self.runner_log = CELL_DIR / f"_runner_{safe}.jsonl"
+        self._failures: list[float] = []
+
+    def _log(self, **fields: Any) -> None:
+        line = {"ts": _now(), "target": self.target, **fields}
+        try:
+            with self.runner_log.open("a") as f:
+                f.write(json.dumps(line) + "\n")
+        except OSError:
+            pass
+
+    def run(self) -> int:
+        attempt = 0
+        while True:
+            cmd = [sys.executable, "-m", self.target, *self.args]
+            self._log(event="spawn", cmd=cmd, attempt=attempt)
+            try:
+                r = subprocess.run(cmd)
+            except KeyboardInterrupt:
+                self._log(event="keyboard_interrupt")
+                return 130
+
+            if r.returncode == 0:
+                self._log(event="clean_exit")
+                return 0
+            if r.returncode != APOPTOSIS_EXIT_CODE:
+                self._log(event="unexpected_exit", code=r.returncode)
+                return r.returncode
+
+            now = _now()
+            self._failures = [t for t in self._failures
+                              if (now - t) < self.QUARANTINE_WINDOW]
+            self._failures.append(now)
+            if len(self._failures) >= self.QUARANTINE_AFTER:
+                self._log(event="quarantine",
+                          reason=f"{len(self._failures)} apoptoses in "
+                                 f"{self.QUARANTINE_WINDOW}s")
+                return APOPTOSIS_EXIT_CODE
+
+            i = min(attempt, len(self.BACKOFF_SCHEDULE) - 1)
+            sleep_s = self.BACKOFF_SCHEDULE[i]
+            self._log(event="restart_backoff", sleep=sleep_s)
+            time.sleep(sleep_s)
+            attempt += 1
+
+
+# ─── Cytokine signaling ───────────────────────────────────────────────────
+# Cells push distress events on a shared channel; subscribers (e.g. mend)
+# wake on patterns like "2 apoptoses in 60s." Push, not poll.
+
+_SIGNAL_PATH = CELL_DIR / "_signals.jsonl"
+
+
+def emit_signal(kind: str, **fields: Any) -> None:
+    """Broadcast a cytokine event onto the cell mesh's shared channel."""
+    _ensure_dir()
+    line = {"ts": _now(), "kind": kind, "pid": os.getpid(), **fields}
+    try:
+        with _SIGNAL_PATH.open("a") as f:
+            f.write(json.dumps(line) + "\n")
+    except OSError:
+        pass
+
+
+def read_signals(*, since: float | None = None,
+                 kinds: tuple[str, ...] | None = None,
+                 max_bytes: int = 65536) -> list[dict]:
+    """Read recent signals. Tails the channel from the end."""
+    if not _SIGNAL_PATH.exists():
+        return []
+    try:
+        with _SIGNAL_PATH.open("rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    out: list[dict] = []
+    for line in text.strip().split("\n"):
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if since is not None and ev.get("ts", 0) < since:
+            continue
+        if kinds is not None and ev.get("kind") not in kinds:
+            continue
+        out.append(ev)
+    return out

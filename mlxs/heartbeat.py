@@ -319,14 +319,23 @@ def run_daemon(interval_s: float = DEFAULT_INTERVAL_S) -> int:
     signal.signal(signal.SIGINT, _on_term)
 
     try:
+        from mlxs.cell import emit_beat as _cell_beat
+    except Exception:  # noqa: BLE001
+        _cell_beat = lambda *_a, **_k: None  # type: ignore[assignment]
+    _cell_beat("heartbeat-sampler", event="start", interval_s=interval_s)
+    try:
         while not stopping["flag"]:
             try:
                 rec = sample_once()
                 _append_and_trim(rec)
+                _cell_beat("heartbeat-sampler",
+                           pressure=rec.get("pressure_pct"),
+                           rss_kb=rec.get("rss_kb"))
             except Exception as e:
                 # Don't let a bad sample kill the daemon; record the
                 # failure inline so we can see it in the tail.
                 _append_and_trim({"ts": time.time(), "error": str(e)[:200]})
+                _cell_beat("heartbeat-sampler", error=str(e)[:120])
             # Sleep in small slices for fast SIGTERM response.
             slept = 0.0
             while slept < interval_s and not stopping["flag"]:

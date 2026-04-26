@@ -291,11 +291,18 @@ def run_daemon(interval_s: float = 5.0, restart_enabled: bool = True) -> int:
             })
 
     try:
+        from mlxs.cell import emit_beat as _cell_beat
+    except Exception:  # noqa: BLE001 — keep watchdog robust against import drift
+        _cell_beat = lambda *_a, **_k: None  # type: ignore[assignment]
+    _cell_beat("watchdog", event="start", interval_s=interval_s)
+    try:
         while not stopping["flag"]:
             try:
                 poll_once(budget, seen, restart_enabled=restart_enabled)
             except Exception as e:
                 _write_event({"action": "ERROR", "reason": f"poll raised: {e}"})
+            _cell_beat("watchdog", restarts=budget.total_restarts
+                        if hasattr(budget, "total_restarts") else None)
             # Sleep in small slices so SIGTERM is responsive.
             slept = 0.0
             while slept < interval_s and not stopping["flag"]:

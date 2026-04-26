@@ -15554,14 +15554,44 @@ def _cmd_genome(argv: list[str]) -> int:
 
 
 def _cmd_cells(argv: list[str]) -> int:
-    """Show the cell mesh — last heartbeat from every cell.
+    """Show the cell mesh, or run a Cell with apoptosis-aware restart.
 
-    A cell with no beat in 30s is flagged yellow; over 120s, red.
+      mlx cells                         list every reporting cell
+      mlx cells run <module> [args...]  run a cell module with backoff-restart
+                                          on apoptosis (exit 2)
+      mlx cells signals [--n 20]        tail recent cytokine events
     """
+    if argv and argv[0] == "run":
+        from mlxs.cell import CellRunner
+        if len(argv) < 2:
+            print(_red("usage: mlx cells run <module> [args...]"), file=sys.stderr)
+            print(_dim("  e.g.  mlx cells run mlxs.heal.mend --workspace ."),
+                  file=sys.stderr)
+            return 2
+        target = argv[1]
+        return CellRunner(target=target, args=argv[2:]).run()
+
+    if argv and argv[0] == "signals":
+        from mlxs.cell import read_signals
+        n = 20
+        if len(argv) >= 3 and argv[1] == "--n":
+            try:
+                n = int(argv[2])
+            except ValueError:
+                pass
+        events = read_signals()[-n:]
+        if not events:
+            print(_dim("(no signals)"))
+            return 0
+        for ev in events:
+            print(f"  {ev.get('ts', 0):.0f}  {ev.get('kind', '?'):<20}  "
+                  f"pid={ev.get('pid', '?')}  {ev}")
+        return 0
+
     from mlxs.cell import Cell
     rows = Cell.peers()
     if not rows:
-        print(_dim("(no cells reporting — start one with `mlx mend` "
+        print(_dim("(no cells reporting — start one with `mlx cells run mlxs.heal.mend` "
                    "or wire a daemon to inherit Cell)"))
         return 0
     now = time.time()
