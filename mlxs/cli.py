@@ -4367,7 +4367,12 @@ def _find_server_by_alias(alias: str) -> dict | None:
 def _cmd_start(argv: list[str]) -> int:
     """`mlx start <alias>` — idempotent ensure-up.
 
-    The contract, written for callers that know nothing:
+    Special targets routed to dedicated subsystems:
+      * `mlx start body`       → animate the self-healing mesh (mend + sentinel)
+      * `mlx start mend`       → mend cell only
+      * `mlx start sentinel`   → sentinel only
+
+    Otherwise the contract, written for callers that know nothing:
       * If a server matching <alias> is already healthy → exit 0, print
         where it is. No spawn, no reload, no duplicate.
       * If no such server is running → spawn it (same code path as
@@ -4381,6 +4386,18 @@ def _cmd_start(argv: list[str]) -> int:
     state as calling it once. That's the whole point — safe to put in
     agent prompts, CI, cron, anywhere.
     """
+    # Body-model targets — route to the dedicated subsystem before
+    # treating the first arg as a model alias.
+    if argv and argv[0] in ("body", "mend", "sentinel"):
+        from mlxs.body import main as _body_main
+        target = argv[0]
+        if target == "body":
+            return _body_main(["start"] + argv[1:])
+        # mend / sentinel — start just that one cell via body
+        return _body_main(["start"] + (
+            ["--no-sentinel"] if target == "mend" else []
+        ) + argv[1:])
+
     ap = argparse.ArgumentParser(
         prog="mlx start",
         description="Idempotent: ensure a server for <alias> is up",
@@ -15578,6 +15595,12 @@ def _cmd_discover(argv: list[str]) -> int:
     return _disc_main(argv)
 
 
+def _cmd_body(argv: list[str]) -> int:
+    """One-keystroke animation of the self-healing mesh (mend + sentinel)."""
+    from mlxs.body import main as _body_main
+    return _body_main(argv)
+
+
 def _cmd_cells(argv: list[str]) -> int:
     """Show the cell mesh, or run a Cell with apoptosis-aware restart.
 
@@ -15712,6 +15735,17 @@ _COMMANDS = {
     "residue":        _cmd_residue,      # the Godel residue tracker
     "fleet":          _cmd_fleet,        # 1000-redundancy bringup lattice
     "discover":       _cmd_discover,     # scan for unknown frameworks/models
+    "body":           _cmd_body,         # start/stop/status the self-healing mesh
+    # Aliases — short forms for muscle memory
+    "fix":            _cmd_mend,         # alias: mend
+    "find":           _cmd_discover,     # alias: discover
+    "scan":           _cmd_discover,     # alias: discover
+    "redundancy":     _cmd_fleet,        # alias: fleet
+    "lattice":        _cmd_fleet,        # alias: fleet
+    "pf":             _cmd_preflight,    # alias: preflight
+    "res":            _cmd_residue,      # alias: residue
+    "gen":            _cmd_genome,       # alias: genome
+    "dis":            _cmd_discover,     # alias: discover
 }
 
 
@@ -15764,13 +15798,14 @@ _SUBCOMMAND_GROUPS = [
         ("diagnose",  "Capture / list / ask-server-about local errors (mlx diagnose capture -- <cmd>; diagnose ask <id>)"),
     ]),
     ("Body model — self-healing mesh", [
+        ("body",      "Animate the body — `body start` spawns mend + sentinel; `body status` / `stop` / `restart` / `logs`. Also `mlx start body`"),
         ("cells",     "Show the cell mesh; `cells run <module>` runs a Cell with apoptosis-aware backoff-restart (alias: peers)"),
-        ("mend",      "Llama-driven diagnoser cell — reads failure tails, dispatches `mlx train code` with auto-revert; --debate for proposer/critic"),
-        ("preflight", "Probe a model's safetensors/config BEFORE load — catches format mismatch, missing shards, wrong dtype"),
-        ("residue",   "The Godel residue — what mlxs cannot yet self-fix; `residue review` asks Llama to propose new capabilities"),
-        ("genome",    "Heritable state — export/import/roll/list/diff/lineage; `roll --distill` Llama-distills a sharper generation; push/pull twin-syncs over ssh"),
-        ("fleet",     "The 1000-redundancy bringup lattice — 10 mlxs × 10 startup × 10 model variants; survivors / best / residue subcommands"),
-        ("discover",  "Scan for what's actually here — every framework on the host, every model artifact on disk, regardless of format. The body reaching outside its known substrate"),
+        ("mend",      "Llama-driven diagnoser cell — reads failure tails, dispatches `mlx train code` with auto-revert; --debate (alias: fix)"),
+        ("preflight", "Probe safetensors/config BEFORE load — catches format mismatch, missing shards, wrong dtype (alias: pf)"),
+        ("residue",   "The Godel residue — what mlxs cannot yet self-fix; `residue review` asks Llama for new capabilities (alias: res)"),
+        ("genome",    "Heritable state — export/import/roll/list/diff/lineage; `roll --distill`; push/pull twin-syncs (alias: gen)"),
+        ("fleet",     "The 1000-redundancy bringup lattice — 10 × 10 × 10 (alias: redundancy, lattice)"),
+        ("discover",  "Scan for what's actually here — every framework, every model, regardless of format (alias: find, scan, dis)"),
     ]),
     ("Shared server + pools", [
         ("ensure-server", "Idempotent: start a serve process if none is running"),
