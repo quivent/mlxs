@@ -88,6 +88,182 @@ def memory_state() -> dict:
     return out
 
 
+def hardware_state() -> dict:
+    """Snapshot of the hardware. Best-effort: every field optional, never raises.
+
+    On Apple Silicon we get chip brand, P/E core counts, unified-memory size,
+    GPU model + core count via system_profiler. On Linux/other we get whatever
+    `uname` and /proc give us.
+    """
+    import platform
+    import subprocess
+    import shutil
+    out: dict[str, Any] = {
+        "platform": platform.system(),
+        "machine": platform.machine(),
+        "platform_release": platform.release(),
+    }
+
+    def _sysctl(key: str) -> str | None:
+        try:
+            r = subprocess.run(["sysctl", "-n", key],
+                               capture_output=True, text=True, timeout=2)
+            if r.returncode == 0:
+                return r.stdout.strip()
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            pass
+        return None
+
+    # CPU brand
+    brand = _sysctl("machdep.cpu.brand_string")
+    if brand:
+        out["cpu_brand"] = brand
+
+    # Counts via sysctl (Darwin only)
+    for key, sysctl in [
+        ("cpu_count_total", "hw.ncpu"),
+        ("perf_cores",       "hw.perflevel0.physicalcpu"),
+        ("eff_cores",        "hw.perflevel1.physicalcpu"),
+        ("memsize",          "hw.memsize"),
+        ("page_size",        "hw.pagesize"),
+    ]:
+        v = _sysctl(sysctl)
+        if v is not None:
+            try:
+                out[key] = int(v)
+            except ValueError:
+                pass
+
+    # GPU via system_profiler (macOS)
+    try:
+        import json as _json
+        r = subprocess.run(
+            ["system_profiler", "SPDisplaysDataType", "-json"],
+            capture_output=True, text=True, timeout=8,
+        )
+        if r.returncode == 0:
+            data = _json.loads(r.stdout)
+            for d in data.get("SPDisplaysDataType", []):
+                model = d.get("sppci_model") or d.get("_name") or ""
+                if model:
+                    out["gpu_name"] = model
+                cores = d.get("sppci_cores") or d.get("spdisplays_metal_family")
+                if cores:
+                    try:
+                        out["gpu_cores"] = int(cores)
+                    except (TypeError, ValueError):
+                        out["gpu_metal_family"] = cores
+                metal = d.get("spdisplays_metalfamily") or d.get("spdisplays_metal")
+                if metal:
+                    out["gpu_metal"] = metal
+                if "gpu_name" in out:
+                    break
+    except (FileNotFoundError, subprocess.TimeoutExpired, ValueError, Exception):
+        pass
+
+    # Disk free under HOME
+    try:
+        usage = shutil.disk_usage(str(Path.home()))
+        out["disk_free"] = int(usage.free)
+        out["disk_total"] = int(usage.total)
+    except Exception:
+        pass
+
+    # mlx-specific
+    try:
+        import mlx.core as mx
+        dev = getattr(mx, "default_device", None)
+        if callable(dev):
+            out["mlx_device"] = str(dev())
+    except Exception:
+        pass
+
+    return out
+
+
+def listening_ports() -> list[dict]:
+    """Every TCP LISTEN socket on this machine + its owner PID and command.
+
+    Surgical inputs: `mlx serve` and our heartbeats know specific PIDs.
+    Combined with this, we can decide per-port whether killing is safe
+    BEFORE doing anything blind.
+    """
+    import subprocess
+    out: list[dict] = []
+    try:
+        r = subprocess.run(
+            ["lsof", "-iTCP", "-sTCP:LISTEN", "-P", "-n"],
+            capture_output=True, text=True, timeout=4,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return out
+    if r.returncode not in (0, 1):
+        # lsof returns 1 when nothing matched — that's fine
+        return out
+    for line in r.stdout.splitlines()[1:]:
+        # COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
+        parts = line.split()
+        if len(parts) < 9:
+            continue
+        command = parts[0]
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        name = parts[8]
+        addr, _, port_s = name.rpartition(":")
+        try:
+            port = int(port_s)
+        except ValueError:
+            continue
+        out.append({"command": command, "pid": pid, "addr": addr, "port": port})
+    return out
+
+
+def mlx_processes() -> list[dict]:
+    """ps-scan for mlx-related processes (servers, training, proxies)."""
+    import re
+    import subprocess
+    pat = re.compile(
+        r"(mlxs\.server|mlxs\.cli|mlxs\.proxy|mlx_lm\.server|"
+        r"\bmlxs?\b.*\b(serve|proxy|train)\b|serve_mtp\.py|mlx-qwen-mtp|"
+        r"\bllama-server\b)"
+    )
+    out: list[dict] = []
+    try:
+        r = subprocess.run(["ps", "-eo", "pid,args"],
+                           capture_output=True, text=True, timeout=4)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return out
+    for line in r.stdout.splitlines()[1:]:
+        line = line.strip()
+        if "grep " in line:
+            continue
+        if not pat.search(line):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        out.append({"pid": pid, "args": parts[1]})
+    return out
+
+
+def is_managed_pid(pid: int) -> tuple[bool, dict | None]:
+    """True if this PID corresponds to an active training heartbeat.
+
+    Returns (managed, heartbeat_record_or_none). Lets callers decide
+    whether terminating that PID is a known-action vs. a wild-shot.
+    """
+    for r in list_active():
+        if int(r.get("pid", 0)) == pid:
+            return True, r
+    return False, None
+
+
 def estimate_model_bytes(model_alias: str) -> int:
     """Rough estimate of how much memory each model needs (4-bit weights)."""
     return {
