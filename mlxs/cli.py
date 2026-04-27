@@ -6940,22 +6940,29 @@ def _try_recover_server(srv: dict, alias: str,
             return ("127.0.0.1", port)
         _t.sleep(0.5)
 
-    # Still unresponsive — full restart.
-    print(_yellow(f"[chat] {alias} still wedged — restarting…"), file=sys.stderr)
+    # Still unresponsive after SIGCONT — the process is wedged hard.
+    # SIGTERM via _cmd_restart doesn't work on a SIGSTOP'd process: the
+    # signal queues, jetsam keeps it suspended, and recovery deadlocks.
+    # SIGKILL is unblockable; the kernel reaps even from Ts state.
+    print(_yellow(f"[chat] {alias} still wedged — SIGKILL pid {pid}, "
+                  "letting autostart spawn fresh"), file=sys.stderr)
     try:
-        _cmd_restart([alias])
-    except Exception as e:  # noqa: BLE001
-        print(_red(f"[chat] restart failed: {type(e).__name__}: {e}"),
-              file=sys.stderr)
-        return None
+        os.kill(pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError) as e:
+        print(_dim(f"  (SIGKILL returned: {e})"), file=sys.stderr)
 
-    deadline = _t.time() + restart_wait_s
-    while _t.time() < deadline:
-        t = _resolve_server(alias)
-        if t is not None:
-            print(_green(f"[chat] {alias} restarted."), file=sys.stderr)
-            return t
-        _t.sleep(1)
+    # Wait for the OS to actually reap so the port + memory free.
+    reap_deadline = _t.time() + 5.0
+    while _t.time() < reap_deadline:
+        try:
+            os.kill(pid, 0)  # raises if dead
+            _t.sleep(0.25)
+        except (OSError, ProcessLookupError):
+            break  # reaped
+
+    # Don't try to restart from here — return None so the caller
+    # (_cmd_chat) falls through to _autostart_server, which knows how
+    # to spawn fresh and apply the scaled health timeout + phase bar.
     return None
 
 
