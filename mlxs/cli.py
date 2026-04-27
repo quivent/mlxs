@@ -6688,6 +6688,37 @@ def _cmd_models(argv: list[str]) -> int:
     return 0
 
 
+def _truly_ready(host: str, port: int, *, timeout_s: float = 15.0) -> bool:
+    """A server is "ready" only when it returns content tokens from a real
+    chat completion. /health=200 is necessary but not sufficient — it can
+    return 200 while warmup is still running and inference would hang.
+
+    This is the single source of truth for "alive enough to use." Used by
+    _resolve_server, _try_recover_server, and _autostart_server.
+    """
+    if _server_health(host, port) is None:
+        return False
+    import json as _json
+    from urllib import request as _req
+    body = _json.dumps({
+        "model": "default",
+        "messages": [{"role": "user", "content": "ok"}],
+        "max_tokens": 2,
+        "temperature": 0.0,
+    }).encode()
+    try:
+        r = _req.Request(f"http://{host}:{port}/v1/chat/completions",
+                          data=body, method="POST",
+                          headers={"Content-Type": "application/json"})
+        with _req.urlopen(r, timeout=timeout_s) as resp:
+            payload = resp.read().decode("utf-8", errors="replace")
+        obj = _json.loads(payload)
+        return bool(obj.get("choices", [{}])[0]
+                      .get("message", {}).get("content"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _scaled_health_timeout(alias_or_repo: str | None, *,
                              floor_s: int = 60,
                              gb_to_seconds: float = 12.0) -> int:
@@ -6823,33 +6854,6 @@ def _autostart_server(alias: str, timeout_s: int | None = None) -> bool:
     spinner.start()
     last_idx = -1
 
-    def _truly_ready(target: tuple[str, int]) -> bool:
-        """/health is necessary but not sufficient. Confirm with a real chat
-        completion — only token emission counts as ready."""
-        host, port = target
-        if _server_health(host, port) is None:
-            return False
-        # Cheap smoke probe: tiny chat completion.
-        import json as _json
-        from urllib import request as _req
-        body = _json.dumps({
-            "model": "default",
-            "messages": [{"role": "user", "content": "ok"}],
-            "max_tokens": 2,
-            "temperature": 0.0,
-        }).encode()
-        try:
-            r = _req.Request(f"http://{host}:{port}/v1/chat/completions",
-                              data=body, method="POST",
-                              headers={"Content-Type": "application/json"})
-            with _req.urlopen(r, timeout=15) as resp:
-                payload = resp.read().decode("utf-8", errors="replace")
-            obj = _json.loads(payload)
-            return bool(obj.get("choices", [{}])[0]
-                          .get("message", {}).get("content"))
-        except Exception:  # noqa: BLE001
-            return False
-
     try:
         while _time.time() < deadline:
             elapsed = _time.time() - started_at
@@ -6859,7 +6863,7 @@ def _autostart_server(alias: str, timeout_s: int | None = None) -> bool:
                 if proc.returncode == 0:
                     _time.sleep(1.0)
                     t = _resolve_server(alias)
-                    if t is not None and _truly_ready(t):
+                    if t is not None and _truly_ready(*t):
                         spinner.stop()
                         print(_green(f"[mlx] {alias} ready on port {t[1]}  "
                                       f"(loaded in {elapsed:.1f}s)"))
@@ -6931,7 +6935,7 @@ def _try_recover_server(srv: dict, alias: str,
 
     deadline = _t.time() + sigcont_wait_s
     while _t.time() < deadline:
-        if _server_health("127.0.0.1", port) is not None:
+        if _truly_ready("127.0.0.1", port):
             print(_green(f"[chat] {alias} recovered (SIGCONT)."), file=sys.stderr)
             return ("127.0.0.1", port)
         _t.sleep(0.5)
@@ -6976,8 +6980,16 @@ def _resolve_server(alias_or_port: str | None, *, kind: str = "serve") -> tuple[
             port = int(s["port"])
         except (TypeError, ValueError, KeyError):
             return None
-        if _server_health(host, port) is None:
-            return None
+        # Strict readiness — /health alone can return 200 mid-warmup.
+        # The smoke probe sends an actual chat completion and waits for
+        # content tokens. Bypass with MLX_RESOLVE_SOFT=1 if the smoke
+        # probe is itself causing problems (e.g. no chat endpoint).
+        if os.environ.get("MLX_RESOLVE_SOFT") == "1":
+            if _server_health(host, port) is None:
+                return None
+        else:
+            if not _truly_ready(host, port):
+                return None
         return (host, port)
 
     def _matches(s: dict, name: str) -> bool:
