@@ -6732,10 +6732,43 @@ def _autostart_server(alias: str, timeout_s: int | None = None) -> bool:
                     f"(scaled by model size; override with MLX_HEALTH_TIMEOUT)"),
               file=sys.stderr)
 
+    # Honest message — distinguish "actually nothing there" from
+    # "something matching the alias exists but couldn't be revived."
+    # The caller (_cmd_chat) has already attempted SIGCONT + restart;
+    # if we're here with a matching process still in ps, it's because
+    # recovery couldn't bring it back. Force-kill so the fresh spawn
+    # can claim the port.
+    existing = _find_server_by_alias(alias)
+    if existing is not None:
+        try:
+            existing_pid = int(existing.get("pid", 0))
+            existing_port = existing.get("port", "?")
+        except (TypeError, ValueError):
+            existing_pid = 0
+            existing_port = "?"
+        if existing_pid:
+            print(_yellow(f"[mlx] {alias} (pid {existing_pid} on :{existing_port}) "
+                          f"didn't recover — killing it before fresh spawn"),
+                  file=sys.stderr)
+            try:
+                import signal as _signal
+                os.kill(existing_pid, _signal.SIGKILL)
+                # brief settle
+                import time as _t0
+                _t0.sleep(1.0)
+            except (OSError, ProcessLookupError) as e:
+                print(_dim(f"  (kill returned: {e})"), file=sys.stderr)
+
     log_path = Path(os.path.expanduser(f"~/.mlx/logs/serve-{alias}.log"))
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    print(_yellow(f"[mlx] no server running — starting {alias} in background"))
+    # Message is contextual: "no server running" only when we actually
+    # checked _find_server_by_alias just above and found nothing.
+    if _find_server_by_alias(alias) is None:
+        print(_yellow(f"[mlx] no server running — starting {alias} in background"))
+    else:
+        print(_yellow(f"[mlx] starting fresh {alias} in background "
+                      "(after recovering from a stuck instance)"))
     print(_dim(f"       logs: {log_path}"))
 
     mlx_bin = sys.argv[0] if sys.argv and "mlx" in sys.argv[0] else "mlx"
