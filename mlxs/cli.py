@@ -15948,6 +15948,14 @@ def _cmd_hoffy(argv: list[str]) -> int:
     return _hoffy_main(argv)
 
 
+def _cmd_surface(argv: list[str]) -> int:
+    """Surface every issue mlxs currently knows about — wedged processes,
+    recent crashes, stuck cells, memory pressure, residue, fleet failures,
+    recipe regression. One screen, all the smoke."""
+    from mlxs.surface import main as _surface_main
+    return _surface_main(argv)
+
+
 def _cmd_cells(argv: list[str]) -> int:
     """Show the cell mesh, or run a Cell with apoptosis-aware restart.
 
@@ -16084,8 +16092,11 @@ _COMMANDS = {
     "discover":       _cmd_discover,     # scan for unknown frameworks/models
     "body":           _cmd_body,         # start/stop/status the self-healing mesh
     "hoffy":          _cmd_hoffy,        # talk to Doug, scan loops, see the umbrella
+    "surface":        _cmd_surface,      # show everything mlxs knows is wrong right now
     # Aliases — short forms for muscle memory
     "fix":            _cmd_mend,         # alias: mend
+    "issues":         _cmd_surface,      # alias: surface
+    "wrong":          _cmd_surface,      # alias: surface
     "find":           _cmd_discover,     # alias: discover
     "scan":           _cmd_discover,     # alias: discover
     "redundancy":     _cmd_fleet,        # alias: fleet
@@ -16158,6 +16169,7 @@ _SUBCOMMAND_GROUPS = [
         ("fleet",     "The 1000-redundancy bringup lattice — 10 × 10 × 10 (alias: redundancy, lattice)"),
         ("discover",  "Scan for what's actually here — every framework, every model, regardless of format (alias: find, scan, dis)"),
         ("hoffy",     "Talk to Doug. `hoffy umbrella` prints the body's five struts; `hoffy loops` scans self-references; `hoffy <question>` asks (alias: doug, hof, hofstadter)"),
+        ("surface",   "Bring everything currently broken to the screen — wedged processes, fresh crashes, stale cells, memory pressure, residue, recipe regression. `--watch N` for live mode (alias: issues, wrong)"),
     ]),
     ("Shared server + pools", [
         ("ensure-server", "Idempotent: start a serve process if none is running"),
