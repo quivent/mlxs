@@ -6758,6 +6758,65 @@ def _autostart_server(alias: str, timeout_s: int = 120) -> bool:
     return False
 
 
+def _try_recover_server(srv: dict, alias: str,
+                          *, sigcont_wait_s: float = 8.0,
+                          restart_wait_s: float = 90.0) -> tuple[str, int] | None:
+    """Revive an unhealthy server before falling back to autostart.
+
+    Two-phase recovery:
+      1. SIGCONT — if macOS jetsam SIGSTOP'd it (Ts state in ps), this
+         alone is often enough to bring /health back.
+      2. Restart — if SIGCONT doesn't restore /health within
+         `sigcont_wait_s`, kill the process and let watchdog/start spawn
+         a fresh one.
+
+    Returns (host, port) on recovery, None on give-up.
+    """
+    import os
+    import signal
+    import time as _t
+
+    try:
+        pid = int(srv.get("pid", 0))
+        port = int(srv.get("port", 0))
+    except (TypeError, ValueError):
+        return None
+    if not pid or not port:
+        return None
+
+    print(_yellow(f"[chat] {alias} on :{port} (pid {pid}) is not responding — "
+                  "trying SIGCONT first…"), file=sys.stderr)
+    try:
+        os.kill(pid, signal.SIGCONT)
+    except (OSError, ProcessLookupError):
+        pass
+
+    deadline = _t.time() + sigcont_wait_s
+    while _t.time() < deadline:
+        if _server_health("127.0.0.1", port) is not None:
+            print(_green(f"[chat] {alias} recovered (SIGCONT)."), file=sys.stderr)
+            return ("127.0.0.1", port)
+        _t.sleep(0.5)
+
+    # Still unresponsive — full restart.
+    print(_yellow(f"[chat] {alias} still wedged — restarting…"), file=sys.stderr)
+    try:
+        _cmd_restart([alias])
+    except Exception as e:  # noqa: BLE001
+        print(_red(f"[chat] restart failed: {type(e).__name__}: {e}"),
+              file=sys.stderr)
+        return None
+
+    deadline = _t.time() + restart_wait_s
+    while _t.time() < deadline:
+        t = _resolve_server(alias)
+        if t is not None:
+            print(_green(f"[chat] {alias} restarted."), file=sys.stderr)
+            return t
+        _t.sleep(1)
+    return None
+
+
 def _resolve_server(alias_or_port: str | None, *, kind: str = "serve") -> tuple[str, int] | None:
     """Find a running server. Returns (host, port) or None.
 
@@ -7563,15 +7622,24 @@ def _cmd_chat(argv: list[str]) -> int:
 
     target = _resolve_server(args.alias)
     if target is None:
-        # Auto-start: launch a server for the requested alias (or the default) and wait.
+        # Idiot-proof recovery. The common stuck states:
+        #   1. Process exists in ps but /health fails (jetsam SIGSTOP, hung
+        #      worker, etc.) → SIGCONT then restart instead of refusing.
+        #   2. No process at all → autostart fresh.
         from mlxs import default_model as _dm
         launch_alias = args.alias if (args.alias and not args.alias.isdigit()) else _dm.get()
-        if not _autostart_server(launch_alias):
-            return 1
-        target = _resolve_server(launch_alias)
+
+        existing = _find_server_by_alias(launch_alias) if launch_alias else None
+        if existing is not None:
+            target = _try_recover_server(existing, launch_alias)
+
         if target is None:
-            print(_red(f"server for {launch_alias!r} failed to come up"), file=sys.stderr)
-            return 1
+            if not _autostart_server(launch_alias):
+                return 1
+            target = _resolve_server(launch_alias)
+            if target is None:
+                print(_red(f"server for {launch_alias!r} failed to come up"), file=sys.stderr)
+                return 1
     host, port = target
 
     # Resolve the model's shortname for the assistant prefix
