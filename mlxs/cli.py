@@ -15983,6 +15983,13 @@ def _cmd_surface(argv: list[str]) -> int:
     return _surface_main(argv)
 
 
+def _cmd_evolve(argv: list[str]) -> int:
+    """Darwinian evolution of the mlxs codebase. Variants in git worktrees,
+    mutated by Llama, scored by tests, selected by fitness."""
+    from mlxs.evolve import main as _evolve_main
+    return _evolve_main(argv)
+
+
 def _cmd_cells(argv: list[str]) -> int:
     """Show the cell mesh, or run a Cell with apoptosis-aware restart.
 
@@ -16120,10 +16127,14 @@ _COMMANDS = {
     "body":           _cmd_body,         # start/stop/status the self-healing mesh
     "hoffy":          _cmd_hoffy,        # talk to Doug, scan loops, see the umbrella
     "surface":        _cmd_surface,      # show everything mlxs knows is wrong right now
+    "evolve":         _cmd_evolve,       # darwinian evolution of the codebase
     # Aliases — short forms for muscle memory
     "fix":            _cmd_mend,         # alias: mend
     "issues":         _cmd_surface,      # alias: surface
     "wrong":          _cmd_surface,      # alias: surface
+    "darwin":         _cmd_evolve,       # alias: evolve
+    "variants":       _cmd_evolve,       # alias: evolve
+    "mutants":        _cmd_evolve,       # alias: evolve
     "find":           _cmd_discover,     # alias: discover
     "scan":           _cmd_discover,     # alias: discover
     "redundancy":     _cmd_fleet,        # alias: fleet
@@ -16197,6 +16208,7 @@ _SUBCOMMAND_GROUPS = [
         ("discover",  "Scan for what's actually here — every framework, every model, regardless of format (alias: find, scan, dis)"),
         ("hoffy",     "Talk to Doug. `hoffy umbrella` prints the body's five struts; `hoffy loops` scans self-references; `hoffy <question>` asks (alias: doug, hof, hofstadter)"),
         ("surface",   "Bring everything currently broken to the screen — wedged processes, fresh crashes, stale cells, memory pressure, residue, recipe regression. `--watch N` for live mode (alias: issues, wrong)"),
+        ("evolve",    "Darwinian evolution of the mlxs codebase — variants in git worktrees, mutated by Llama, scored by tests; init / mutate / fitness / select / generation / list / clean (alias: darwin, variants, mutants)"),
     ]),
     ("Shared server + pools", [
         ("ensure-server", "Idempotent: start a serve process if none is running"),
