@@ -250,6 +250,58 @@ def _check_fleet_failures() -> list[dict]:
     return []
 
 
+def _check_split_brain() -> list[dict]:
+    """Three liveness checks should agree. When they don't, the server is
+    in a transitional or wedged state — surface that explicitly so the
+    user sees the disagreement before it bites them."""
+    issues: list[dict] = []
+    try:
+        from mlxs.cli import _find_servers, _readiness_checks
+    except Exception:
+        return issues
+
+    try:
+        servers = _find_servers()
+    except Exception:
+        return issues
+
+    for s in servers:
+        try:
+            port = int(s.get("port", 0))
+        except (TypeError, ValueError):
+            continue
+        if not port:
+            continue
+        try:
+            checks = _readiness_checks(s.get("host", "127.0.0.1"), port,
+                                        timeout_s=4.0)
+        except Exception:
+            continue
+        n_pass = sum(checks.values())
+        n_total = len(checks)
+        if 0 < n_pass < n_total:
+            disagree = [k for k, v in checks.items() if not v]
+            agree = [k for k, v in checks.items() if v]
+            sev = "warning" if n_pass >= 2 else "critical"
+            alias = ""
+            try:
+                from mlxs.cli import _shortname_for
+                alias = _shortname_for(s.get("model", "")) or ""
+            except Exception:
+                pass
+            label = f"{alias}:{port}" if alias else f"port {port}"
+            issues.append({
+                "severity": sev,
+                "kind": "split_brain",
+                "message": f"{label} liveness split — {agree} pass, {disagree} fail",
+                "hint": ("if /health passes but smoke fails, warmup may be "
+                         "in progress; if smoke passes but process is missing, "
+                         "ps is stale; if process passes but /health fails, "
+                         "the server is starting or wedged"),
+            })
+    return issues
+
+
 def _check_recipe_regression() -> list[dict]:
     rows = _read_jsonl(RECIPES_PATH)
     if len(rows) < 4:
@@ -281,7 +333,8 @@ def survey() -> dict[str, Any]:
                        _check_memory_pressure,
                        _check_residue,
                        _check_fleet_failures,
-                       _check_recipe_regression):
+                       _check_recipe_regression,
+                       _check_split_brain):
         try:
             issues.extend(collector())
         except Exception as e:  # noqa: BLE001

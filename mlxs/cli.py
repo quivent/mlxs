@@ -6740,16 +6740,27 @@ def _is_loading_alive(pid: int, *, max_age_s: float = 900.0) -> bool:
     return age_s < max_age_s
 
 
-def _truly_ready(host: str, port: int, *, timeout_s: float = 15.0) -> bool:
-    """A server is "ready" only when it returns content tokens from a real
-    chat completion. /health=200 is necessary but not sufficient — it can
-    return 200 while warmup is still running and inference would hang.
+def _readiness_checks(host: str, port: int, *, timeout_s: float = 15.0) -> dict[str, bool]:
+    """Three independent liveness checks. Used by _truly_ready (consensus)
+    and by `mlx surface` (split-brain detection — when checks disagree)."""
+    out: dict[str, bool] = {"health": False, "process": False, "smoke": False}
 
-    This is the single source of truth for "alive enough to use." Used by
-    _resolve_server, _try_recover_server, and _autostart_server.
-    """
-    if _server_health(host, port) is None:
-        return False
+    # 1. /health endpoint
+    try:
+        out["health"] = _server_health(host, port) is not None
+    except Exception:  # noqa: BLE001
+        out["health"] = False
+
+    # 2. is there an actual mlx serve process bound to this port?
+    try:
+        for s in _find_servers():
+            if str(s.get("port", "")) == str(port):
+                out["process"] = True
+                break
+    except Exception:  # noqa: BLE001
+        out["process"] = False
+
+    # 3. smoke probe — actual chat completion returns content tokens
     import json as _json
     from urllib import request as _req
     body = _json.dumps({
@@ -6765,10 +6776,26 @@ def _truly_ready(host: str, port: int, *, timeout_s: float = 15.0) -> bool:
         with _req.urlopen(r, timeout=timeout_s) as resp:
             payload = resp.read().decode("utf-8", errors="replace")
         obj = _json.loads(payload)
-        return bool(obj.get("choices", [{}])[0]
-                      .get("message", {}).get("content"))
+        out["smoke"] = bool(obj.get("choices", [{}])[0]
+                              .get("message", {}).get("content"))
     except Exception:  # noqa: BLE001
-        return False
+        out["smoke"] = False
+
+    return out
+
+
+def _truly_ready(host: str, port: int, *, timeout_s: float = 15.0,
+                 require_quorum: int = 2) -> bool:
+    """Quorum-based readiness — at least `require_quorum` of {health,
+    process, smoke} must pass. Default 2-of-3 lets a server be "ready"
+    even if one signal is briefly disagreeing (e.g. ps cache lag), but
+    catches the case where /health=200 but inference is wedged.
+
+    Single source of truth for "alive enough to use." Used by
+    _resolve_server, _try_recover_server, and _autostart_server.
+    """
+    checks = _readiness_checks(host, port, timeout_s=timeout_s)
+    return sum(checks.values()) >= require_quorum
 
 
 def _scaled_health_timeout(alias_or_repo: str | None, *,
