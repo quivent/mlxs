@@ -6780,43 +6780,89 @@ def _autostart_server(alias: str, timeout_s: int | None = None) -> bool:
             start_new_session=True,
         )
 
-    # Phase markers to look for in the log
-    _PHASES = [
-        ("downloading",         "downloading weights from HuggingFace"),
-        ("loading ",            "loading weights into memory"),
-        ("patch_model applied", "compiling fused kernels (V5 mx.compile)"),
-        ("MTP bank ready",      "MTP head bank ready, warming up"),
-        ("MTP warmup done",     "MTP warmup done, starting HTTP server"),
-        ("Starting httpd",      "HTTP server starting"),
+    # Phase markers — five visible steps, ordered.
+    # Each step has a label and the log marker that proves it's started.
+    _STEPS = [
+        ("disk",     "disk read",          ("downloading", "Downloading", "Fetching")),
+        ("mem",      "memory load",        ("loading ", "Loading model")),
+        ("dequant",  "4-bit dequant",      ("dequant", "quantize", "Quantized")),
+        ("graph",    "MLX graph compile",  ("patch_model applied", "mx.compile",
+                                             "compiled (V5", "fused kernels")),
+        ("warmup",   "warmup forward",     ("MTP warmup done", "warmup done",
+                                             "Starting httpd", "Listening on")),
     ]
 
-    def _current_phase() -> str:
+    def _current_step_index() -> int:
+        """Return the highest step index whose marker has appeared."""
         try:
             text = log_path.read_text()
         except OSError:
-            return f"{alias} loading"
-        phase = f"{alias} loading"
-        for marker, label in _PHASES:
-            if marker in text:
-                phase = f"{alias}: {label}"
-        return phase
+            return 0
+        idx = 0
+        for i, (_id, _label, markers) in enumerate(_STEPS):
+            if any(m in text for m in markers):
+                idx = i
+        return idx
+
+    def _step_bar(current_idx: int, elapsed_s: float) -> str:
+        """Render the 5-step progress bar with the current phase highlighted."""
+        bits: list[str] = []
+        for i, (sid, label, _m) in enumerate(_STEPS):
+            if i < current_idx:
+                bits.append(_green(f"✓ {sid}"))
+            elif i == current_idx:
+                bits.append(_yellow(f"▸ {sid}"))
+            else:
+                bits.append(_dim(f"· {sid}"))
+        return f"{alias} [{elapsed_s:5.1f}s]  " + "  ".join(bits)
 
     import time as _time
-    deadline = _time.time() + timeout_s
-    spinner = _Spinner(_dim(f"{alias} loading (first launch may take 30-60s)"))
+    started_at = _time.time()
+    deadline = started_at + timeout_s
+    spinner = _Spinner(_dim(f"{alias} starting"))
     spinner.start()
-    last_phase = ""
+    last_idx = -1
+
+    def _truly_ready(target: tuple[str, int]) -> bool:
+        """/health is necessary but not sufficient. Confirm with a real chat
+        completion — only token emission counts as ready."""
+        host, port = target
+        if _server_health(host, port) is None:
+            return False
+        # Cheap smoke probe: tiny chat completion.
+        import json as _json
+        from urllib import request as _req
+        body = _json.dumps({
+            "model": "default",
+            "messages": [{"role": "user", "content": "ok"}],
+            "max_tokens": 2,
+            "temperature": 0.0,
+        }).encode()
+        try:
+            r = _req.Request(f"http://{host}:{port}/v1/chat/completions",
+                              data=body, method="POST",
+                              headers={"Content-Type": "application/json"})
+            with _req.urlopen(r, timeout=15) as resp:
+                payload = resp.read().decode("utf-8", errors="replace")
+            obj = _json.loads(payload)
+            return bool(obj.get("choices", [{}])[0]
+                          .get("message", {}).get("content"))
+        except Exception:  # noqa: BLE001
+            return False
+
     try:
         while _time.time() < deadline:
+            elapsed = _time.time() - started_at
             if proc.poll() is not None:
                 # Code 0 = background wrapper exited cleanly after handing off
                 # to the actual server child. Give the child a moment then check.
                 if proc.returncode == 0:
                     _time.sleep(1.0)
                     t = _resolve_server(alias)
-                    if t is not None and _server_health(*t) is not None:
+                    if t is not None and _truly_ready(t):
                         spinner.stop()
-                        print(_green(f"[mlx] {alias} ready on port {t[1]}"))
+                        print(_green(f"[mlx] {alias} ready on port {t[1]}  "
+                                      f"(loaded in {elapsed:.1f}s)"))
                         return True
                 spinner.stop()
                 print(_red(f"serve process exited early (code {proc.returncode})"), file=sys.stderr)
@@ -6829,15 +6875,19 @@ def _autostart_server(alias: str, timeout_s: int | None = None) -> bool:
                     pass
                 return False
             t = _resolve_server(alias)
-            if t is not None and _server_health(*t) is not None:
+            if t is not None and _truly_ready(t):
                 spinner.stop()
-                print(_green(f"[mlx] {alias} ready on port {t[1]}"))
+                print(_green(f"[mlx] {alias} ready on port {t[1]}  "
+                              f"(loaded in {elapsed:.1f}s)"))
                 return True
-            # Update spinner label with current phase
-            ph = _current_phase()
-            if ph != last_phase:
-                spinner.set_label(_dim(ph))
-                last_phase = ph
+            # Update spinner label with the 5-step progress bar
+            idx = _current_step_index()
+            if idx != last_idx:
+                spinner.set_label(_step_bar(idx, elapsed))
+                last_idx = idx
+            else:
+                # refresh elapsed every tick so the user sees motion
+                spinner.set_label(_step_bar(idx, elapsed))
             _time.sleep(0.5)
     finally:
         spinner.stop()
