@@ -4415,8 +4415,10 @@ def _cmd_start(argv: list[str]) -> int:
     ap.add_argument("alias", help="Model alias (llama, qwen, ...) or existing port number")
     ap.add_argument("--port", type=str, default=None,
                     help="Preferred port — defaults to the model preset's port")
-    ap.add_argument("--health-timeout", type=int, default=180,
-                    help="Seconds to wait for /health before giving up (default 180)")
+    ap.add_argument("--health-timeout", type=int, default=None,
+                    help="Seconds to wait for /health before giving up. "
+                         "Default scales with model size (3B→60s, 27B→324s, "
+                         "70B→840s); override with MLX_HEALTH_TIMEOUT env var.")
     ap.add_argument("--quiet", "-q", action="store_true",
                     help="Suppress progress output; only print final status")
     args = ap.parse_args(argv)
@@ -4481,6 +4483,12 @@ def _cmd_start(argv: list[str]) -> int:
     if not args.quiet:
         print(_dim(f"  → spawned pid {proc.pid}, logs: {log_path}"))
 
+    if args.health_timeout is None:
+        args.health_timeout = _scaled_health_timeout(args.alias)
+        if not args.quiet:
+            print(_dim(f"  health timeout = {args.health_timeout}s "
+                        f"(scaled by model size; override with --health-timeout "
+                        f"or MLX_HEALTH_TIMEOUT)"))
     deadline = _time.time() + args.health_timeout
     spinner = _Spinner(_dim(f"{args.alias} loading (up to {args.health_timeout}s)")) if not args.quiet else None
     if spinner:
@@ -6680,12 +6688,49 @@ def _cmd_models(argv: list[str]) -> int:
     return 0
 
 
-def _autostart_server(alias: str, timeout_s: int = 120) -> bool:
+def _scaled_health_timeout(alias_or_repo: str | None, *,
+                             floor_s: int = 60,
+                             gb_to_seconds: float = 12.0) -> int:
+    """Health timeout that scales with model size.
+
+    Cold-loading 4-bit weights from disk on Apple Silicon runs roughly
+    1 GB / second on a warm cache, much slower from cold. Pessimistic
+    factor of 12 s/GB gives 70B → ~840s, 27B → ~324s, 3B → 60s (floor),
+    1B → 60s (floor). Override with MLX_HEALTH_TIMEOUT env var.
+    """
+    try:
+        env_override = int(os.environ.get("MLX_HEALTH_TIMEOUT", ""))
+        if env_override > 0:
+            return env_override
+    except (ValueError, TypeError):
+        pass
+
+    repo = alias_or_repo
+    if repo:
+        try:
+            from mlxs.models_registry import by_alias as _by_alias
+            preset = _by_alias(repo)
+            if preset is not None:
+                repo = preset.repo
+        except Exception:
+            pass
+    est_gb = _parse_model_memory_gb(repo) if repo else None
+    if est_gb is None:
+        return floor_s * 2  # 120s — safe default for unknown sizes
+    return max(floor_s, int(est_gb * gb_to_seconds))
+
+
+def _autostart_server(alias: str, timeout_s: int | None = None) -> bool:
     """Spawn `mlx serve <alias>` as a detached background process and wait for health."""
     from mlxs.models_registry import by_alias
     if by_alias(alias) is None:
         print(_red(f"{alias!r} is not a known preset alias"), file=sys.stderr)
         return False
+    if timeout_s is None:
+        timeout_s = _scaled_health_timeout(alias)
+        print(_dim(f"  health timeout = {timeout_s}s "
+                    f"(scaled by model size; override with MLX_HEALTH_TIMEOUT)"),
+              file=sys.stderr)
 
     log_path = Path(os.path.expanduser(f"~/.mlx/logs/serve-{alias}.log"))
     log_path.parent.mkdir(parents=True, exist_ok=True)
