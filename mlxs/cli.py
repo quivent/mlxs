@@ -3401,8 +3401,14 @@ def _parse_model_memory_gb(repo_or_path: str | None) -> float | None:
     """Estimate resident memory needed for a model from its repo name.
 
     Parses '27B' / '70B' / '0.6B' param counts and '4bit'/'8bit'/'fp16' bit widths.
-    Returns GB including ~25% overhead for KV cache + activations, or None if
-    the name is unparseable.
+    Returns GB including empirical overhead for KV cache + activations + MLX
+    buffers + tokenizer + initial context allocation. None if unparseable.
+
+    Overhead factor: empirically 1.9× to 2.3× observed in practice. The
+    old 1.25× value was systematically optimistic — it under-estimated
+    by ~60% on real workloads, leading to OOM kills under jetsam
+    pressure. Default is now 2.0×; override with MLX_MEM_OVERHEAD env
+    var if your workload's KV usage is unusual.
     """
     if not repo_or_path:
         return None
@@ -3427,7 +3433,11 @@ def _parse_model_memory_gb(repo_or_path: str | None) -> float | None:
     else:
         bits = 16
     params_bytes = billion * 1e9 * (bits / 8)
-    return params_bytes * 1.25 / 1e9  # +25% for KV cache / activations / MLX buffers
+    try:
+        overhead = float(os.environ.get("MLX_MEM_OVERHEAD", "2.0"))
+    except ValueError:
+        overhead = 2.0
+    return params_bytes * overhead / 1e9
 
 
 def _available_memory_gb() -> float:
