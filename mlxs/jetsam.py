@@ -56,6 +56,14 @@ _THRESHOLD_CRITICAL = 15
 # Cooldown between same-level actions (don't thrash)
 _ACTION_COOLDOWN_S = 30.0
 
+# Heavy-model proactive eviction — kick in at WARN if a server is at least
+# this big AND its alias matches the heavy-preset substring set. The 70B at
+# 4-bit comfortably blows past 30 GB resident; 27B/33B presets sit a bit
+# lower but still get hit by KV regrowth, so the substring match is the
+# real trigger and the RSS floor is just belt-and-braces.
+_PROACTIVE_RSS_FLOOR_GB = 30.0
+_HEAVY_NAME_SUBSTRINGS = ("70b", "33b", "34b", "27b")
+
 # Cooldown between auto-resume attempts — give the just-respawned model
 # time to actually load weights before another resume sweep fires.
 _RESUME_COOLDOWN_S = 60.0
@@ -167,6 +175,19 @@ def _english_for(record: dict) -> str:
                 f"{'s' if ok_n != 1 else ''} to free space. "
                 "The cache will rebuild as you chat — only the "
                 "in-memory state is gone.")
+
+    if event == "proactive_evict":
+        alias = record.get("alias") or _shortname(record.get("model", "?"))
+        rss = record.get("rss_gb")
+        rss_s = f" (using {rss:.1f} GB)" if isinstance(rss, (int, float)) and rss > 0 else ""
+        if record.get("ok"):
+            return (f"Memory pressure rising ({pct}) and a heavy model "
+                    f"is loaded ({alias}{rss_s}). Cleared its "
+                    "conversation cache early to keep it alive.")
+        reason = record.get("reason", "unknown reason")
+        return (f"Memory pressure rising ({pct}) and a heavy model is "
+                f"loaded ({alias}{rss_s}). Tried to clear its "
+                f"conversation cache early but it didn't take ({reason}).")
 
     if event == "graceful_sacrifice":
         pid = record.get("pid", "?")
@@ -320,6 +341,80 @@ def evict_kv(port: int, *, timeout_s: float = 3.0) -> tuple[bool, str]:
                     f"http {resp.status}")
     except Exception as e:  # noqa: BLE001
         return False, f"{type(e).__name__}: {e}"
+
+
+def _is_heavy_server(srv: dict) -> bool:
+    """A server qualifies as 'heavy' if its RSS is >= the floor AND its
+    alias or model id mentions one of the known-big presets. Both gates
+    matter: RSS alone catches anything mid-load, and the substring match
+    guards against false positives on smaller models that happen to be
+    momentarily large."""
+    rss = srv.get("_rss_gb")
+    if not isinstance(rss, (int, float)) or rss < _PROACTIVE_RSS_FLOOR_GB:
+        return False
+    haystack = " ".join(
+        str(srv.get(k, "") or "") for k in ("alias", "model")
+    ).lower()
+    return any(s in haystack for s in _HEAVY_NAME_SUBSTRINGS)
+
+
+def _proactive_evict_for_heavy(level: int | None) -> dict | None:
+    """At WARN, scan running servers for a heavy one and evict its KV
+    cache once. Returns the structured event record so callers can log
+    + announce, or None when nothing matched.
+
+    Kept separate from `work()` so it's exercisable in unit-style probes
+    without instantiating a Cell.
+    """
+    try:
+        from mlxs.cli import _find_servers, _rss_gb
+    except Exception:
+        return None
+    try:
+        servers = _find_servers()
+    except Exception:
+        return None
+    if not servers:
+        return None
+    # Pick the largest heavy server — same shape as graceful_sacrifice's
+    # target so cost and benefit line up: free the most KV with one shot.
+    candidates: list[tuple[float, dict]] = []
+    for s in servers:
+        try:
+            pid = int(s.get("pid", 0))
+        except (TypeError, ValueError):
+            continue
+        if not pid:
+            continue
+        try:
+            rss = _rss_gb(pid)
+        except Exception:
+            rss = 0.0
+        s["_rss_gb"] = rss
+        if _is_heavy_server(s):
+            candidates.append((rss, s))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda t: t[0], reverse=True)
+    srv = candidates[0][1]
+    try:
+        port = int(srv.get("port", 0))
+    except (TypeError, ValueError):
+        port = 0
+    if not port:
+        return None
+    ok, why = evict_kv(port)
+    return {
+        "event": "proactive_evict",
+        "port": port,
+        "pid": srv.get("pid"),
+        "alias": srv.get("alias") or _shortname(srv.get("model", "?")),
+        "model": srv.get("model"),
+        "rss_gb": srv.get("_rss_gb"),
+        "level": level,
+        "ok": ok,
+        "reason": why,
+    }
 
 
 def graceful_sacrifice(srv: dict) -> tuple[bool, str]:
@@ -584,9 +679,22 @@ class PressureWatcher(Cell):
         _log_event({"event": "pressure_state", "state": state, "level": level})
 
         if state == "warn":
-            # Just surface the warning; let surface/mend pick it up.
+            # Surface the warning; let surface/mend pick it up.
             _say({"event": "pressure_state", "state": "warn",
                   "level": level})
+            # Then, if a heavy model is loaded, do a single-shot
+            # proactive eviction now — buys the 70B headroom before
+            # the slope steepens into URGENT. Same _ACTION_COOLDOWN_S
+            # guard already gates this branch, so it can't thrash.
+            try:
+                rec = _proactive_evict_for_heavy(level)
+            except Exception as e:  # noqa: BLE001
+                _log_event({"event": "proactive_evict_failed",
+                            "reason": f"{type(e).__name__}: {e}",
+                            "level": level})
+                rec = None
+            if rec is not None:
+                _say(rec)
 
         elif state == "urgent":
             # Evict KV on every running server. KV is recoverable on

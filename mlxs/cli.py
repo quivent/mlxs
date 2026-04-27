@@ -390,6 +390,29 @@ def _cmd_serve(argv: list[str]) -> int:
     }
     argv = [_FRIENDLY.get(a, a) for a in argv]
 
+    # Heavy-model KV-cap default — large models (>= 30 GB est) pre-allocate
+    # their KV cache aggressively. Default mlx-lm picks the model's full
+    # native context (131k for llama-3.3-70B), which spikes resident memory
+    # before the model is even ready to chat. 8192 tokens of pre-allocated
+    # KV is plenty for any chat session and slashes that up-front spike,
+    # which is what was getting the 70B SIGSTOP'd by jetsam under typical
+    # macOS load. Skipped if the user supplied an explicit cap.
+    _kv_already_set = any(
+        a == "--max-kv-size" or (isinstance(a, str) and a.startswith("--max-kv-size="))
+        for a in argv
+    )
+    if "--model" in argv and not _kv_already_set:
+        _mi = argv.index("--model")
+        _model_for_cap = argv[_mi + 1] if _mi + 1 < len(argv) else None
+        _est = _parse_model_memory_gb(_model_for_cap) if _model_for_cap else None
+        if isinstance(_est, (int, float)) and _est >= 30:
+            argv = argv + ["--max-kv-size", "8192"]
+            print(_dim(
+                f"[mlx] heavy model (~{_est:.0f} GB est) — capping "
+                "pre-allocated KV at 8192 tokens to keep startup memory "
+                "in check (override with --max-context N or --ctx N)"
+            ))
+
     # Resolve aliases passed to any --<flag> <alias> position (draft/model repos)
     for flag in ("--model", "--draft-model"):
         if flag in argv:
