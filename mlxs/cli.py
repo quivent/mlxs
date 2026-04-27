@@ -15990,6 +15990,13 @@ def _cmd_evolve(argv: list[str]) -> int:
     return _evolve_main(argv)
 
 
+def _cmd_jetsam(argv: list[str]) -> int:
+    """Cooperate with macOS jetsam — voluntarily shed memory (KV evict,
+    graceful SIGTERM of largest server) before the OS forces SIGSTOP/SIGKILL."""
+    from mlxs.jetsam import main as _jetsam_main
+    return _jetsam_main(argv)
+
+
 def _cmd_cells(argv: list[str]) -> int:
     """Show the cell mesh, or run a Cell with apoptosis-aware restart.
 
@@ -16128,6 +16135,7 @@ _COMMANDS = {
     "hoffy":          _cmd_hoffy,        # talk to Doug, scan loops, see the umbrella
     "surface":        _cmd_surface,      # show everything mlxs knows is wrong right now
     "evolve":         _cmd_evolve,       # darwinian evolution of the codebase
+    "jetsam":         _cmd_jetsam,       # cooperate with macOS jetsam (memory pressure)
     # Aliases — short forms for muscle memory
     "fix":            _cmd_mend,         # alias: mend
     "issues":         _cmd_surface,      # alias: surface
@@ -16135,6 +16143,7 @@ _COMMANDS = {
     "darwin":         _cmd_evolve,       # alias: evolve
     "variants":       _cmd_evolve,       # alias: evolve
     "mutants":        _cmd_evolve,       # alias: evolve
+    "pressure":       _cmd_jetsam,       # alias: jetsam
     "find":           _cmd_discover,     # alias: discover
     "scan":           _cmd_discover,     # alias: discover
     "redundancy":     _cmd_fleet,        # alias: fleet
@@ -16209,6 +16218,7 @@ _SUBCOMMAND_GROUPS = [
         ("hoffy",     "Talk to Doug. `hoffy umbrella` prints the body's five struts; `hoffy loops` scans self-references; `hoffy <question>` asks (alias: doug, hof, hofstadter)"),
         ("surface",   "Bring everything currently broken to the screen — wedged processes, fresh crashes, stale cells, memory pressure, residue, recipe regression. `--watch N` for live mode (alias: issues, wrong)"),
         ("evolve",    "Darwinian evolution of the mlxs codebase — variants in git worktrees, mutated by Llama, scored by tests; init / mutate / fitness / select / generation / list / clean (alias: darwin, variants, mutants)"),
+        ("jetsam",    "Cooperate with macOS memory-pressure: WARN→surface, URGENT→evict KV, CRITICAL→graceful SIGTERM the largest server. Survive by shedding ballast (alias: pressure)"),
     ]),
     ("Shared server + pools", [
         ("ensure-server", "Idempotent: start a serve process if none is running"),
