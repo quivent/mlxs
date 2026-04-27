@@ -107,8 +107,9 @@ def _mlxs_repo_root() -> Path:
 # ─── Start / stop / status ────────────────────────────────────────────────
 
 def start_body(*, workspace: Path | None = None,
-               with_sentinel: bool = True) -> dict:
-    """Spawn mend + sentinel as detached background cells. Returns status dict."""
+               with_sentinel: bool = True,
+               with_jetsam: bool = True) -> dict:
+    """Spawn mend + sentinel + jetsam-watch as detached background cells."""
     _ensure()
     workspace = workspace or _mlxs_repo_root()
     pids = _read_pids()
@@ -127,6 +128,21 @@ def start_body(*, workspace: Path | None = None,
                                     "log": str(CELL_DIR / "mend.out.log")})
         except Exception as e:  # noqa: BLE001
             out["errors"].append(f"mend: {type(e).__name__}: {e}")
+
+    # jetsam-watch — proactive memory-pressure cooperation
+    if with_jetsam:
+        if pids.get("jetsam-watch") and _alive(pids["jetsam-watch"]):
+            out["already_running"].append({"name": "jetsam-watch",
+                                            "pid": pids["jetsam-watch"]})
+        else:
+            try:
+                argv = [_mlx_bin(), "jetsam", "watch"]
+                pid = _spawn_detached("jetsam-watch", argv)
+                pids["jetsam-watch"] = pid
+                out["started"].append({"name": "jetsam-watch", "pid": pid,
+                                        "log": str(CELL_DIR / "jetsam-watch.out.log")})
+            except Exception as e:  # noqa: BLE001
+                out["errors"].append(f"jetsam-watch: {type(e).__name__}: {e}")
 
     # sentinel — POSIX shell outside layer
     if with_sentinel:
@@ -260,10 +276,11 @@ def main(argv: list[str] | None = None) -> int:
                                               "designed but dormant.")
     sub = ap.add_subparsers(dest="cmd")  # not required; default → status
 
-    p_start = sub.add_parser("start", help="Spawn mend + sentinel as detached cells")
+    p_start = sub.add_parser("start", help="Spawn mend + sentinel + jetsam-watch as detached cells")
     p_start.add_argument("--workspace", default=None,
                           help="Path Llama-driven mend may edit (default: mlxs repo root)")
     p_start.add_argument("--no-sentinel", action="store_true")
+    p_start.add_argument("--no-jetsam", action="store_true")
 
     p_stop = sub.add_parser("stop", help="SIGTERM tracked cells")
     p_stop.add_argument("name", nargs="*", help="Specific cells to stop (default: all tracked)")
@@ -278,7 +295,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "start":
         ws = Path(args.workspace).expanduser().resolve() if args.workspace else None
-        result = start_body(workspace=ws, with_sentinel=not args.no_sentinel)
+        result = start_body(workspace=ws,
+                             with_sentinel=not args.no_sentinel,
+                             with_jetsam=not args.no_jetsam)
         print(json.dumps(result, indent=2))
         print()
         _print_status(status_body())
