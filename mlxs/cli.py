@@ -7796,12 +7796,36 @@ def _cmd_chat(argv: list[str]) -> int:
     servers = _find_servers()
     model_name = args.alias or "mlx"
     model_full = ""
+    server_argv = ""
     for s in servers:
         if str(s["port"]) == str(port):
             model_name = _shortname_for(s["model"])
             model_full = s["model"]
+            server_argv = s.get("args", "") or ""
             break
     ctx_window = _model_context_length(model_full) if model_full else None
+
+    # Spec-decode indicator: if the running server's argv mentions a draft
+    # model, display it as "model→draft" so the chat REPL surfaces that
+    # speculative decoding is engaged. Match `--spec-decode <X>`,
+    # `--draft <X>`, `--draft-model <X>` (X may be alias or repo path).
+    def _detect_draft(argv_str: str) -> str | None:
+        if not argv_str:
+            return None
+        for flag in ("--spec-decode", "--draft-model", "--draft"):
+            m = re.search(rf"{re.escape(flag)}\s+(\S+)", argv_str)
+            if m:
+                v = m.group(1)
+                if v.lower() in ("off", "none", "false", "0"):
+                    return None
+                # Compress repo paths (mlx-community/...) to last segment
+                short = v.split("/")[-1] if "/" in v else v
+                return short
+        return None
+
+    draft_name = _detect_draft(server_argv)
+    if draft_name:
+        model_name = f"{model_name}→{draft_name}"
 
     from mlxs import context as _ctx
 
