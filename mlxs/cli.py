@@ -550,6 +550,17 @@ def _cmd_serve(argv: list[str]) -> int:
             print(_dim("  override with --force or MLX_FORCE=1"), file=sys.stderr)
             return 1
 
+    # Memory-aware refusal — if jetsam has killed this large model
+    # repeatedly in the last hour, refuse with a plain-English message
+    # naming the cause and the heavy apps competing for memory.
+    # Skipped for foreground respawn / --force / MLX_FORCE_LARGE=1.
+    _force_large = bool(os.environ.get("MLX_FORCE_LARGE"))
+    if not foreground and not force and not _force_large:
+        history = _jetsam_history_guard(model_repo, alias)
+        if history is not None:
+            print(history["message"], file=sys.stderr)
+            return 1
+
     # Extract host and log-level from argv for _build_serve_cmd.
     _host = "127.0.0.1"
     if "--host" in argv:
@@ -3520,6 +3531,331 @@ def _memory_guard(model_repo: str | None, alias: str) -> dict | None:
             "snap": snap,
         }
     return None
+
+
+# ─── memory-aware refusal: jetsam history + competing apps ───────────────
+# When a model alias has been jetsam-killed repeatedly in the recent past,
+# refuse to spawn it again with a plain-English explanation. The user's
+# explicit ask: "build in actually english that says jetsam stopped this
+# for this reason not computer talk".
+
+def _recent_jetsam_kills(alias: str, *, window_s: float = 3600) -> list[dict]:
+    """Read shutdown.jsonl + jetsam.jsonl, return entries in the last
+    ``window_s`` seconds that look jetsam-caused for ``alias``.
+
+    Sources:
+      - ``~/.mlx/logs/shutdown.jsonl`` — server-death log. Match when
+        ``diagnostic`` mentions "jetsam" OR ``system_evidence.signatures``
+        / ``kernel_evidence.signatures`` contain "pressure_kill" / "jetsam",
+        AND the row's alias or model resolves to ``alias``.
+      - ``~/.mlx/logs/jetsam.jsonl`` — pressure event log written by
+        ``mlxs.jetsam``. Match ``graceful_sacrifice`` rows whose model
+        resolves to ``alias``, and ``pressure_state`` rows with
+        ``state == "critical"``.
+
+    Returns ``list[dict]`` sorted by ``ts`` ascending. Each dict carries at
+    least ``ts``, ``source`` ("shutdown" | "jetsam"), and ``event``.
+    """
+    import json as _json
+    import time as _time
+
+    now = _time.time()
+    cutoff = now - max(0.0, float(window_s))
+    out: list[dict] = []
+
+    # Resolve alias → canonical key so we can match shutdown rows whose
+    # only identifier is ``model``.
+    target_key = ""
+    target_alias = (alias or "").strip().lower()
+    try:
+        from mlxs.models_registry import by_alias as _by_alias
+        _p = _by_alias(alias) if alias else None
+        if _p is not None:
+            target_key = _canonical_model_key(_p.repo) or ""
+    except Exception:  # noqa: BLE001
+        target_key = ""
+
+    def _matches_alias(row: dict) -> bool:
+        ra = (row.get("alias") or "").strip().lower()
+        if target_alias and ra and ra == target_alias:
+            return True
+        rm = row.get("model") or ""
+        if rm:
+            if target_key and _canonical_model_key(rm) == target_key:
+                return True
+            # Fallback: alias name appears inside the model repo (covers
+            # "Llama-3.3-70B" ↔ "llama").
+            if target_alias and target_alias in rm.lower():
+                return True
+        return False
+
+    # 1. shutdown.jsonl — server-death log.
+    shutdown_path = Path.home() / ".mlx" / "logs" / "shutdown.jsonl"
+    if shutdown_path.exists():
+        try:
+            with shutdown_path.open() as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = _json.loads(line)
+                    except _json.JSONDecodeError:
+                        continue
+                    ts = row.get("ts")
+                    if not isinstance(ts, (int, float)) or ts < cutoff:
+                        continue
+                    diag = (row.get("diagnostic") or "").lower()
+                    sys_sigs = (row.get("system_evidence") or {}).get("signatures") or []
+                    kern_sigs = (row.get("kernel_evidence") or {}).get("signatures") or []
+                    is_jetsam = (
+                        "jetsam" in diag
+                        or "pressure_kill" in sys_sigs
+                        or "jetsam" in kern_sigs
+                        or "pressure_kill" in kern_sigs
+                    )
+                    if not is_jetsam:
+                        continue
+                    if not _matches_alias(row):
+                        continue
+                    out.append({
+                        "ts": float(ts),
+                        "source": "shutdown",
+                        "event": row.get("event", "disappeared"),
+                        "alias": row.get("alias"),
+                        "model": row.get("model"),
+                        "diagnostic": row.get("diagnostic"),
+                    })
+        except OSError:
+            pass
+
+    # 2. jetsam.jsonl — pressure event log.
+    pressure_path = Path.home() / ".mlx" / "logs" / "jetsam.jsonl"
+    if pressure_path.exists():
+        try:
+            with pressure_path.open() as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = _json.loads(line)
+                    except _json.JSONDecodeError:
+                        continue
+                    ts = row.get("ts")
+                    if not isinstance(ts, (int, float)) or ts < cutoff:
+                        continue
+                    ev = row.get("event") or ""
+                    if ev == "graceful_sacrifice":
+                        if not _matches_alias(row):
+                            continue
+                        out.append({
+                            "ts": float(ts),
+                            "source": "jetsam",
+                            "event": ev,
+                            "model": row.get("model"),
+                            "reason": row.get("reason"),
+                        })
+                    elif ev == "pressure_state" and (row.get("state") == "critical"):
+                        # Critical pressure isn't alias-specific, but it
+                        # still witnesses the same hostile environment.
+                        out.append({
+                            "ts": float(ts),
+                            "source": "jetsam",
+                            "event": ev,
+                            "state": row.get("state"),
+                            "level": row.get("level"),
+                        })
+        except OSError:
+            pass
+
+    out.sort(key=lambda r: r.get("ts", 0.0))
+    return out
+
+
+def _competing_memory_apps(top_n: int = 3) -> list[dict]:
+    """Return up to ``top_n`` heavy non-mlxs processes by RSS.
+
+    Uses ``ps -axm -o rss=,comm=``. Filters out kernel tasks, mlx-related
+    processes, and items below ~200 MB. Returns dicts shaped
+    ``{name, rss_gb}`` sorted by RSS descending. Best-effort: returns ``[]``
+    on any failure (the caller should treat absence as "couldn't check").
+    """
+    try:
+        out = subprocess.check_output(
+            ["ps", "-axm", "-o", "rss=,comm="],
+            text=True, stderr=subprocess.DEVNULL,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return []
+
+    # Aggregate by friendly app name. macOS apps spawn many helper procs
+    # (Chrome alone has ~30); we want the sum, not 30 separate rows.
+    totals: dict[str, float] = {}
+    for raw in out.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            rss_kb = int(parts[0])
+        except ValueError:
+            continue
+        if rss_kb < 50_000:  # below ~50 MB — noise
+            continue
+        comm = parts[1].strip()
+        comm_lower = comm.lower()
+        # Skip kernel + mlx + python harness procs.
+        if not comm or comm.startswith("/kernel") or comm == "kernel_task":
+            continue
+        if "mlx" in comm_lower or "/mlxs/" in comm_lower:
+            continue
+        if comm.endswith("/mlx") or comm.endswith("/mlx-server"):
+            continue
+        # Friendly names: collapse Helper variants to the parent app.
+        base = os.path.basename(comm) or comm
+        # Strip ".app/Contents/MacOS/Foo" → "Foo"
+        if ".app/" in comm:
+            try:
+                app_part = comm.split(".app/", 1)[0]
+                base = os.path.basename(app_part) or base
+            except Exception:  # noqa: BLE001
+                pass
+        # Common helper-process collapsing.
+        for prefix in ("Google Chrome", "Microsoft Edge", "Slack", "Signal",
+                       "Cursor", "Code", "Visual Studio Code", "Firefox",
+                       "Safari", "Spotify", "Notion", "Discord", "Zoom",
+                       "Docker", "OrbStack"):
+            if prefix.lower() in comm_lower:
+                base = prefix
+                break
+        # Filter the python harness running this very check.
+        if base.lower() in ("python", "python3", "python3.11", "python3.12"):
+            continue
+        totals[base] = totals.get(base, 0.0) + (rss_kb / 1024 / 1024)  # KB → GB
+
+    ranked = sorted(totals.items(), key=lambda kv: kv[1], reverse=True)
+    out_rows: list[dict] = []
+    for name, gb in ranked:
+        if gb < 0.2:  # under 200 MB — not really competing
+            continue
+        out_rows.append({"name": name, "rss_gb": round(gb, 1)})
+        if len(out_rows) >= max(1, int(top_n)):
+            break
+    return out_rows
+
+
+def _jetsam_history_guard(model_repo: str | None, alias: str,
+                          *, min_kills: int = 2,
+                          large_threshold_gb: float = 30.0,
+                          window_s: float = 3600) -> dict | None:
+    """If this alias has been jetsam-killed ``>= min_kills`` times in the
+    last ``window_s`` and the model is large (``>= large_threshold_gb``),
+    return a plain-English refusal payload. Else None.
+
+    The returned dict has ``message`` (multi-line, color-formatted) and
+    ``snap`` (the underlying memory snapshot).
+    """
+    if not alias:
+        return None
+    est = _parse_model_memory_gb(model_repo) if model_repo else None
+    # Don't refuse small models — the user explicitly asked that 3B and
+    # smaller never trigger this.
+    if est is None or est < float(large_threshold_gb):
+        return None
+
+    events = _recent_jetsam_kills(alias, window_s=window_s)
+    # Count alias-attributed kills (graceful_sacrifice + shutdown
+    # disappeared rows). Bare critical-pressure rows are environmental
+    # context, not per-alias kills, so they don't count toward the
+    # threshold but DO get reported in the message.
+    kill_events = [
+        e for e in events
+        if e.get("event") in ("disappeared", "graceful_sacrifice")
+    ]
+    if len(kill_events) < int(min_kills):
+        return None
+
+    import time as _time
+    now = _time.time()
+    most_recent = max((e["ts"] for e in kill_events), key=lambda t: t)
+    earliest = min((e["ts"] for e in kill_events), key=lambda t: t)
+    age_recent_min = max(0.0, (now - most_recent) / 60.0)
+    span_min = max(0.0, (now - earliest) / 60.0)
+
+    free_gb = _available_memory_gb()
+    apps = _competing_memory_apps(top_n=3)
+
+    # ── Build the message in plain English. ─────────────────────────────
+    def _fmt_age(min_v: float) -> str:
+        if min_v < 1.0:
+            secs = int(round(min_v * 60))
+            return f"{secs} seconds ago" if secs != 1 else "1 second ago"
+        if min_v < 90:
+            m = int(round(min_v))
+            return f"{m} minutes ago" if m != 1 else "1 minute ago"
+        h = min_v / 60.0
+        return f"{h:.1f} hours ago"
+
+    n = len(kill_events)
+    times_word = "time" if n == 1 else "times"
+    lines: list[str] = []
+    lines.append(_red(_bold(f"Refusing to start {alias}.")))
+    lines.append("")
+    lines.append(
+        f"macOS jetsam has killed this model {_bold(str(n))} {times_word} "
+        f"in the last {_fmt_age(span_min)[:-4].strip() or 'hour'} "
+        f"because the system was running out of memory. "
+        f"The most recent kill was {_bold(_fmt_age(age_recent_min))}."
+    )
+    lines.append("")
+
+    if apps:
+        lines.append("Right now you have these heavy processes competing for memory:")
+        for a in apps:
+            name = str(a.get("name", "?"))
+            gb = float(a.get("rss_gb", 0.0))
+            lines.append(f"  {_yellow('•')} {name.ljust(18)} {_bold(f'{gb:.1f} GB')}")
+        lines.append("")
+    else:
+        lines.append(_dim("(could not enumerate heavy processes — ps unavailable)"))
+        lines.append("")
+
+    free_str = f"{free_gb:.0f} GB free" if free_gb > 0 else "(free memory unknown)"
+    lines.append(
+        f"This model needs {_bold(f'~{est:.0f} GB')} and your system has "
+        f"{_bold(free_str)}, but free memory is fragile — pressure events "
+        f"have been frequent. To proceed:"
+    )
+    lines.append("")
+
+    # Suggest closing the top apps if they sum to a meaningful number.
+    if apps:
+        recoverable = sum(float(a.get("rss_gb", 0.0)) for a in apps)
+        names = " / ".join(str(a.get("name", "?")) for a in apps[:3])
+        lines.append(
+            f"  {_yellow('•')} Close {names} "
+            f"{_dim(f'(recommended: frees ~{recoverable:.0f} GB)')}"
+        )
+    lines.append(
+        f"  {_yellow('•')} Or override:  {_bold(f'MLX_FORCE_LARGE=1 mlx serve {alias}')}"
+    )
+    lines.append(
+        f"  {_yellow('•')} Or use a smaller model:  "
+        f"{_bold('mlx serve mlx-community/Llama-3.2-3B-Instruct-4bit')}"
+    )
+
+    return {
+        "message": "\n".join(lines),
+        "n_kills": n,
+        "most_recent_min": age_recent_min,
+        "span_min": span_min,
+        "est_gb": est,
+        "free_gb": free_gb,
+        "apps": apps,
+    }
 
 
 def _canonical_model_key(model: str | None) -> str:
@@ -6878,6 +7214,23 @@ def _autostart_server(alias: str, timeout_s: int | None = None) -> bool:
                 _t0.sleep(1.0)
             except (OSError, ProcessLookupError) as e:
                 print(_dim(f"  (kill returned: {e})"), file=sys.stderr)
+
+    # Memory-aware refusal at autospawn — same plain-English check as
+    # `mlx serve`. Chat-triggered autospawn must not blow past a
+    # repeating jetsam history just because the user typed at a prompt.
+    # Override: MLX_FORCE_LARGE=1 (mirrors the _cmd_serve gate).
+    if not bool(os.environ.get("MLX_FORCE_LARGE")):
+        _model_repo = None
+        try:
+            _preset = by_alias(alias)
+            if _preset is not None:
+                _model_repo = _preset.repo
+        except Exception:  # noqa: BLE001
+            _model_repo = None
+        history = _jetsam_history_guard(_model_repo, alias) if _model_repo else None
+        if history is not None:
+            print(history["message"], file=sys.stderr)
+            return False
 
     log_path = Path(os.path.expanduser(f"~/.mlx/logs/serve-{alias}.log"))
     log_path.parent.mkdir(parents=True, exist_ok=True)
