@@ -6688,6 +6688,58 @@ def _cmd_models(argv: list[str]) -> int:
     return 0
 
 
+def _proc_state(pid: int) -> tuple[str, float] | None:
+    """Return (stat, age_seconds) for a pid, or None if absent.
+
+    `stat` is the BSD ps STAT field: R/S/I (running/sleep/idle),
+    T or Ts (stopped — what jetsam SIGSTOP looks like), Z (zombie).
+    """
+    try:
+        out = subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "stat=,etime="],
+            text=True, stderr=subprocess.DEVNULL).strip()
+    except subprocess.CalledProcessError:
+        return None
+    if not out:
+        return None
+    parts = out.split(None, 1)
+    if len(parts) < 2:
+        return None
+    stat = parts[0]
+    etime = parts[1]
+    # etime: [DD-]HH:MM:SS or MM:SS
+    age_s = 0.0
+    try:
+        if "-" in etime:
+            days, rest = etime.split("-", 1)
+            h, m, s = rest.split(":")
+            age_s = int(days) * 86400 + int(h) * 3600 + int(m) * 60 + int(s)
+        else:
+            chunks = etime.split(":")
+            if len(chunks) == 3:
+                h, m, s = chunks
+                age_s = int(h) * 3600 + int(m) * 60 + int(s)
+            elif len(chunks) == 2:
+                m, s = chunks
+                age_s = int(m) * 60 + int(s)
+    except (ValueError, IndexError):
+        pass
+    return (stat, age_s)
+
+
+def _is_loading_alive(pid: int, *, max_age_s: float = 900.0) -> bool:
+    """True if pid is alive, not stopped (no T in stat), not zombie, and
+    young enough to plausibly still be loading weights. The double-spawn
+    guard uses this to decide "wait" vs "kill and respawn"."""
+    info = _proc_state(pid)
+    if info is None:
+        return False
+    stat, age_s = info
+    if "T" in stat or stat.startswith("Z"):
+        return False
+    return age_s < max_age_s
+
+
 def _truly_ready(host: str, port: int, *, timeout_s: float = 15.0) -> bool:
     """A server is "ready" only when it returns content tokens from a real
     chat completion. /health=200 is necessary but not sufficient — it can
@@ -6763,12 +6815,10 @@ def _autostart_server(alias: str, timeout_s: int | None = None) -> bool:
                     f"(scaled by model size; override with MLX_HEALTH_TIMEOUT)"),
               file=sys.stderr)
 
-    # Honest message — distinguish "actually nothing there" from
-    # "something matching the alias exists but couldn't be revived."
-    # The caller (_cmd_chat) has already attempted SIGCONT + restart;
-    # if we're here with a matching process still in ps, it's because
-    # recovery couldn't bring it back. Force-kill so the fresh spawn
-    # can claim the port.
+    # Guard #2: if a healthy mid-load process exists, don't spawn a
+    # second one. Wait for the in-flight load instead. This is the
+    # canonical double-spawn prevention — the user's pid 29158 +
+    # pid 71349 jetsam cascade started exactly here.
     existing = _find_server_by_alias(alias)
     if existing is not None:
         try:
@@ -6777,14 +6827,26 @@ def _autostart_server(alias: str, timeout_s: int | None = None) -> bool:
         except (TypeError, ValueError):
             existing_pid = 0
             existing_port = "?"
+
+        if existing_pid and _is_loading_alive(existing_pid):
+            print(_yellow(f"[mlx] {alias} (pid {existing_pid} on :{existing_port}) "
+                          "is already loading — refusing to double-spawn"),
+                  file=sys.stderr)
+            print(_dim(f"       wait for it, or `mlx stop {existing_pid}` "
+                        "first if you really mean to start fresh."),
+                  file=sys.stderr)
+            return False
+
+        # Process exists but not progressing (Ts, dying, or stuck).
+        # Recovery already tried; force-kill so the fresh spawn can
+        # claim the port.
         if existing_pid:
             print(_yellow(f"[mlx] {alias} (pid {existing_pid} on :{existing_port}) "
-                          f"didn't recover — killing it before fresh spawn"),
+                          "didn't recover — killing it before fresh spawn"),
                   file=sys.stderr)
             try:
                 import signal as _signal
                 os.kill(existing_pid, _signal.SIGKILL)
-                # brief settle
                 import time as _t0
                 _t0.sleep(1.0)
             except (OSError, ProcessLookupError) as e:
@@ -6925,6 +6987,34 @@ def _try_recover_server(srv: dict, alias: str,
         return None
     if not pid or not port:
         return None
+
+    # Guard #1: don't kill a process that's legitimately mid-load. A
+    # 70B 4-bit cold-load can take 5-10 minutes — interrupting it and
+    # spawning a second one is exactly the double-spawn pattern that
+    # caused tonight's jetsam cascade. If the process is alive, not
+    # SIGSTOP'd, and recently spawned, just wait for it.
+    if _is_loading_alive(pid):
+        print(_dim(f"[chat] {alias} (pid {pid}) appears to be mid-load — "
+                    "waiting for /health rather than restarting…"),
+              file=sys.stderr)
+        loading_deadline = _t.time() + restart_wait_s + 600  # generous
+        while _t.time() < loading_deadline:
+            if _truly_ready("127.0.0.1", port):
+                print(_green(f"[chat] {alias} finished loading."),
+                      file=sys.stderr)
+                return ("127.0.0.1", port)
+            # If the process slips into Ts or dies during the wait,
+            # break out so we can SIGKILL it below.
+            if not _is_loading_alive(pid):
+                print(_yellow(f"[chat] {alias} stopped progressing during "
+                              "load — falling through to recovery"),
+                      file=sys.stderr)
+                break
+            _t.sleep(2.0)
+        else:
+            # Hit the patience ceiling. Treat as wedged.
+            print(_yellow(f"[chat] {alias} load exceeded patience window — "
+                          "recovering"), file=sys.stderr)
 
     print(_yellow(f"[chat] {alias} on :{port} (pid {pid}) is not responding — "
                   "trying SIGCONT first…"), file=sys.stderr)
