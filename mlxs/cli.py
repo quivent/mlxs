@@ -122,6 +122,7 @@ def _print_serve_help() -> None:
     print(_bold(_yellow("Backend")) + _dim(" (inference engine selection)"))
     print(f"  {_green('--backend mlx')}       MLX inference (default)")
     print(f"  {_green('--backend llamacpp')}  llama-server inference (requires llama-server in PATH)")
+    print(f"  {_green('--backend lithos')}    lithos inference (.lion artifacts)")
 
 
 def _build_serve_cmd(
@@ -224,7 +225,7 @@ def _cmd_serve(argv: list[str]) -> int:
         foreground = True
         argv = [a for a in argv if a not in ("--foreground", "--fg")]
 
-    # Extract --backend <mlx|llamacpp> before forwarding argv to mlx-lm argparse.
+    # Extract --backend <mlx|llamacpp|lithos> before forwarding argv to mlx-lm argparse.
     explicit_backend: str | None = None
     if "--backend" in argv:
         i = argv.index("--backend")
@@ -232,10 +233,10 @@ def _cmd_serve(argv: list[str]) -> int:
             explicit_backend = argv[i + 1]
             argv = argv[:i] + argv[i + 2:]
         else:
-            print(_red("--backend requires a value (mlx or llamacpp)"), file=sys.stderr)
+            print(_red("--backend requires a value (mlx, llamacpp, or lithos)"), file=sys.stderr)
             return 1
-        if explicit_backend not in ("mlx", "llamacpp"):
-            print(_red(f"--backend must be 'mlx' or 'llamacpp', got {explicit_backend!r}"),
+        if explicit_backend not in ("mlx", "llamacpp", "lithos"):
+            print(_red(f"--backend must be 'mlx', 'llamacpp', or 'lithos', got {explicit_backend!r}"),
                   file=sys.stderr)
             return 1
 
@@ -304,6 +305,10 @@ def _cmd_serve(argv: list[str]) -> int:
                 model_val = os.path.expanduser(preset.path) if preset.path else ""
                 if explicit_backend is None:
                     explicit_backend = "llamacpp"
+            elif preset.backend == "lithos":
+                model_val = os.path.expanduser(preset.path) if preset.path else ""
+                if explicit_backend is None:
+                    explicit_backend = "lithos"
             else:
                 model_val = preset.repo
             argv = ["--model", model_val] + argv[1:]
@@ -490,6 +495,8 @@ def _cmd_serve(argv: list[str]) -> int:
             _preset_backend = getattr(_pb, "backend", None)
         elif model_repo.endswith(".gguf") or (os.path.isfile(model_repo) and "gguf" in model_repo.lower()):
             _preset_backend = "llamacpp"
+        elif model_repo.endswith(".lion") or (os.path.isfile(model_repo) and "lion" in model_repo.lower()):
+            _preset_backend = "lithos"
     effective_backend: str = explicit_backend or _preset_backend or "mlx"
 
     # Duplicate-model guard: refuse if a live server is already on the same
@@ -526,6 +533,19 @@ def _cmd_serve(argv: list[str]) -> int:
                 backend="llamacpp", model=model_repo or "",
                 port=chosen_port, host="127.0.0.1", fg=True,
                 log_level="WARNING", extra_argv=[],
+            )
+        elif effective_backend == "lithos":
+            _MTP_FLAGS_DRY = {"--mtp-heads", "--mtp-chain", "--mtp-conf-threshold",
+                              "--mtp-sigma-step", "--mtp-per-pos-bank",
+                              "--no-mtp-per-pos-bank", "--no-mtp"}
+            _dry_mtp = [a for a in argv if a in _MTP_FLAGS_DRY]
+            if _dry_mtp:
+                print(_dim(f"[mtp flags ignored for lithos backend: {' '.join(_dry_mtp)}]"))
+            from mlxs.backends.lithos import build_lithos_cmd
+            child_cmd = build_lithos_cmd(
+                model=model_repo or "",
+                port=chosen_port, host="127.0.0.1",
+                log_level="WARNING",
             )
         else:
             child_cmd = [sys.executable, "-m", "mlxs", "serve", "--fg"] + argv
@@ -646,6 +666,34 @@ def _cmd_serve(argv: list[str]) -> int:
             log_level=_log_level,
             extra_argv=_llama_extra,
         )
+    elif effective_backend == "lithos":
+        if _mtp_extra:
+            print(_dim(f"[mtp flags ignored for lithos backend: {' '.join(_mtp_extra)}]"))
+        # For lithos, strip mlx-lm-only flags before forwarding as extra_argv.
+        _MLXLM_ONLY = {
+            "--log-level", "--host", "--port", "--model",
+            "--prompt-cache-limit", "--max-tokens", "--draft-model",
+            "--num-draft-tokens", "--chat-template-args", "--adapter-path",
+        }
+        _lithos_extra: list[str] = []
+        _j = 0
+        while _j < len(_clean_argv):
+            tok = _clean_argv[_j]
+            if tok in _MLXLM_ONLY:
+                _j += 2
+                continue
+            _lithos_extra.append(tok)
+            _j += 1
+        from mlxs.backends.lithos import build_lithos_cmd
+        _serve_cmd = build_lithos_cmd(
+            model=model_repo or "",
+            port=chosen_port,
+            host=_host,
+            log_level=_log_level,
+        )
+        # Forwarded flags (post-strip) tack onto the back; lithos-server
+        # decides what to do with anything it doesn't recognize.
+        _serve_cmd += _lithos_extra
     else:
         # MLX: pass all argv (including MTP flags) through as extra_argv is already in argv.
         # The respawn command for bg mode uses argv directly; fg uses serve_main.
@@ -679,6 +727,15 @@ def _cmd_serve(argv: list[str]) -> int:
                     stdin=subprocess.DEVNULL,
                     start_new_session=True,
                 )
+        elif effective_backend == "lithos":
+            # lithos: launch the lithos backend subprocess directly. Fail loud if it can't start.
+            with open(log_path, "a") as log:
+                proc = subprocess.Popen(
+                    _serve_cmd,
+                    stdout=log, stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
         else:
             env = {
                 **os.environ,
@@ -700,19 +757,22 @@ def _cmd_serve(argv: list[str]) -> int:
 
         # Each phase prints its own line with color + elapsed time. Detection is
         # substring-based against the log tail.
-        _PHASES = (
-            [  # llamacpp phase markers (llama-server log strings)
+        if effective_backend == "llamacpp":
+            _PHASES = [  # llamacpp phase markers (llama-server log strings)
                 ("llm_load_tensors",    "loading weights"),
                 ("llama_kv_cache",      "KV cache allocated"),
                 ("HTTP server listening", "HTTP server ready"),
-            ] if effective_backend == "llamacpp" else
-            [  # mlx phase markers
+            ]
+        elif effective_backend == "lithos":
+            from mlxs.backends.lithos import get_phase_markers
+            _PHASES = get_phase_markers()
+        else:
+            _PHASES = [  # mlx phase markers
                 ("loading ",            "loading weights"),
                 ("patch_model applied", "kernels compiled (V5 mx.compile)"),
                 ("MTP bank ready",      "MTP bank ready"),
                 ("MTP warmup done",     "warmup done — starting HTTP server"),
             ]
-        )
 
         import time as _time
         timeout_s = 180
@@ -820,6 +880,11 @@ def _cmd_serve(argv: list[str]) -> int:
             print(_red("llama-server not found — install llama.cpp and ensure llama-server is in PATH"),
                   file=sys.stderr)
             return 1
+
+    if effective_backend == "lithos":
+        # Foreground lithos: exec the lithos subprocess directly (replaces this process).
+        # No try/except fallback per spec — fail loud if the binary isn't found.
+        os.execvp(_serve_cmd[0], _serve_cmd)
 
     # Order matters: set sys.argv BEFORE importing serve. The serve module runs
     # `_split_argv()` at import time, which consumes --no-mtp / --mtp-* from

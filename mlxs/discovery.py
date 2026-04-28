@@ -138,6 +138,7 @@ _FORMAT_HINTS: tuple[tuple[str, str], ...] = (
     ("bf16", "bf16"), ("fp16", "fp16"),
     ("gguf", "gguf"), ("gptq", "gptq"),
     ("awq", "awq"), ("exl2", "exl2"),
+    ("lion", "lithos"),
 )
 
 
@@ -147,6 +148,8 @@ def _detect_format(model_dir: Path) -> str:
     for hint, fmt in _FORMAT_HINTS:
         if hint in name:
             return fmt
+    if list(model_dir.glob("*.lion")):
+        return "lithos"
     if list(model_dir.glob("*.gguf")):
         return "gguf"
     safes = list(model_dir.glob("*.safetensors"))

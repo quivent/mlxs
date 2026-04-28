@@ -19,8 +19,8 @@ class ModelPreset:
     description: str          # one-liner
     good_as_draft: bool = False  # small enough to use with --draft-model
     tags: tuple[str, ...] = field(default_factory=tuple)
-    backend: str = "mlx"           # "mlx" | "llamacpp"
-    path: str | None = None        # local path for llamacpp (.gguf file or dir)
+    backend: str = "mlx"           # "mlx" | "llamacpp" | "lithos"
+    path: str | None = None        # local path for llamacpp (.gguf file or dir) or lithos (.lion file)
 
 
 _PRESETS: list[ModelPreset] = [
@@ -132,6 +132,6 @@ def resolve(alias_or_repo: str) -> str:
     p = by_alias(alias_or_repo)
     if p is None:
         return alias_or_repo
-    if p.backend == "llamacpp":
+    if p.backend in ("llamacpp", "lithos"):
         return os.path.expanduser(p.path) if p.path else alias_or_repo
     return p.repo
