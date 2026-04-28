@@ -25,3 +25,6 @@ mlxs = "mlxs.cli:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["mlxs*"]
+
+[tool.setuptools.package-data]
+"mlxs.cooperate" = ["examples/*.txt"]
