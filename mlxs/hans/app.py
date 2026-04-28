@@ -1,10 +1,4 @@
-"""mlx hans — Claude Code-styled placeholder TUI built on textual.
-
-This is a *visual design match*: the focus is on layout, palette, dividers,
-role indicators, the slash-command palette, and the thinking spinner.
-The functionality is intentionally a placeholder — submitting a message
-triggers a fake "thinking" delay then echoes a hardcoded canned reply.
-"""
+"""mlx hans — TUI for mlxs."""
 
 from __future__ import annotations
 
@@ -36,16 +30,23 @@ except ModuleNotFoundError as e:  # pragma: no cover
 
 STYLES_PATH = str(Path(__file__).with_name("styles.tcss"))
 
+VERSION = "0.1.0"
 MODEL_NAME = "claude-opus-4-7"
-MODE_NAME = "Sonnet via mlxs"
 
-# Canned response for placeholder mode
+CAPTAIN_ART = (
+    "     ___\n"
+    "    /___\\\n"
+    "   |_____|\n"
+    "   (o   o)\n"
+    "    \\ ~ /\n"
+    "     \\_/"
+)
+
 CANNED_REPLY = (
-    "Hans, this is the design match — palette, dividers, prompt glyph, "
-    "and the slash-command palette are all wired into [b]textual[/b]. "
-    "Functionality wiring to follow.\n\n"
+    "Standing by, Captain. Streaming wiring is next — this turn is a "
+    "placeholder echo to confirm the UI flow.\n\n"
     "When [accent]mlxs[/accent] is hooked in for real, this is where the "
-    "streamed response goes. For now, every reply is the same."
+    "streamed response lands."
 )
 
 SLASH_COMMANDS = [
@@ -75,19 +76,22 @@ THINKING_FRAMES = [
 
 
 class HeaderBar(Static):
-    """Top header line: title left, mode middle, context right."""
+    """Top header: captain + mlx hans + version, model stacked above path."""
 
     def render(self):
         from rich.table import Table
-        title = "[b #c0c0c0]mlx hans[/b #c0c0c0]"
-        mode = f"[#d97757]✻ {MODE_NAME}[/#d97757]"
-        cwd = os.path.basename(os.getcwd()) or "/"
-        right = f"[#7a7a7d]{cwd}  ·  ⏵ ready[/#7a7a7d]"
-        tbl = Table.grid(expand=True)
+        cwd = os.getcwd()
+        left = (
+            f"[#d97757]{CAPTAIN_ART}[/#d97757]"
+        )
+        right_top = f"[b #c0c0c0]mlx hans[/b #c0c0c0]  [#7a7a7d]v{VERSION}[/#7a7a7d]"
+        right_mid = f"[#d97757]✻ {MODEL_NAME}[/#d97757]"
+        right_bot = f"[#7a7a7d]{cwd}[/#7a7a7d]"
+        right = f"{right_top}\n{right_mid}\n{right_bot}"
+        tbl = Table.grid(expand=True, padding=(0, 2))
         tbl.add_column(justify="left", no_wrap=True)
-        tbl.add_column(justify="center", ratio=1, no_wrap=True)
-        tbl.add_column(justify="right", no_wrap=True)
-        tbl.add_row(title, mode, right)
+        tbl.add_column(justify="left", ratio=1, no_wrap=True)
+        tbl.add_row(left, right)
         return tbl
 
 
@@ -107,17 +111,10 @@ class StatusBar(Static):
         tbl.add_column(justify="left", no_wrap=True)
         tbl.add_column(justify="right", ratio=1, no_wrap=True)
         left = (
-            f"[#d97757]{MODEL_NAME}[/#d97757]  "
-            f"[#7a7a7d]·[/#7a7a7d]  "
-            f"[#a0a0a0]{self.tokens:,} tokens[/#a0a0a0]  "
-            f"[#7a7a7d]·[/#7a7a7d]  "
-            f"[#87b87f]● connected[/#87b87f]"
+            f"[#a0a0a0]{self.tokens:,}t[/#a0a0a0]  "
+            f"[#87b87f]●[/#87b87f]"
         )
-        right = (
-            "[#7a7a7d]"
-            "Ctrl+C exit  ·  / cmd  ·  @ files  ·  ↑ history"
-            "[/#7a7a7d]"
-        )
+        right = "[#7a7a7d]^C exit · / cmd · @ file · ↑ hist[/#7a7a7d]"
         tbl.add_row(left, right)
         return tbl
 
@@ -357,22 +354,20 @@ class HansApp(App):
     def compose(self) -> ComposeResult:
         yield HeaderBar(id="header")
 
-        yield VerticalScroll(id="conversation")
-        yield ThinkingIndicator(id="thinking")
-
-        # palette + mentions sit just above input
+        with Vertical(id="input-wrap"):
+            with Horizontal(id="input-frame"):
+                yield Label("›", id="prompt-glyph")
+                yield Input(
+                    placeholder="Try \"how does this codebase work?\"",
+                    id="prompt-input",
+                )
         yield SlashPalette(id="palette")
         yield MentionsPopover(id="mentions")
 
-        with Vertical(id="bottom-bar"):
-            with Vertical(id="input-wrap"):
-                with Horizontal(id="input-frame"):
-                    yield Label("›", id="prompt-glyph")
-                    yield Input(
-                        placeholder="Try \"how does this codebase work?\"",
-                        id="prompt-input",
-                    )
-            yield StatusBar(id="status")
+        yield VerticalScroll(id="conversation")
+        yield ThinkingIndicator(id="thinking")
+
+        yield StatusBar(id="status")
 
     # ---- lifecycle --------------------------------------------------------
 
