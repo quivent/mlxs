@@ -1,0 +1,173 @@
+/* mlx hans — Claude Code visual match (textual CSS / TCSS) */
+
+/* ================== Root + Screen ================== */
+
+Screen {
+    background: #161617;
+    color: #d4d4d4;
+}
+
+/* ================== Top header bar ================== */
+
+#header {
+    dock: top;
+    height: 7;
+    background: #161617;
+    color: #7a7a7d;
+    padding: 1 1;
+    border-bottom: solid #2a2a2c;
+}
+
+/* ================== Conversation pane ================== */
+
+#conversation {
+    background: #161617;
+    padding: 1 2;
+    scrollbar-background: #161617;
+    scrollbar-color: #3a3a3c;
+    scrollbar-color-hover: #b56641;
+    scrollbar-color-active: #d97757;
+    scrollbar-size: 1 1;
+}
+
+/* User message: subtle left bar */
+.user-turn {
+    padding: 0 0 0 2;
+    border-left: thick #5e5e60;
+    color: #cccccc;
+    margin: 0 0 1 0;
+    height: auto;
+}
+
+/* Assistant message: no bubble, leading glyph + content, like Claude Code */
+.assistant-turn {
+    padding: 0 0 0 0;
+    margin: 0 0 1 0;
+    color: #e6e6e6;
+    height: auto;
+}
+
+/* Tool/edit collapsed card — chevron + filename, expandable */
+.tool-card {
+    background: #1c1c1d;
+    border: round #2a2a2c;
+    padding: 0 1;
+    margin: 0 0 1 0;
+    color: #7a7a7d;
+    height: auto;
+}
+
+.tool-card.expanded {
+    border: round #b56641;
+    color: #c0c0c0;
+}
+
+/* Thinking indicator */
+#thinking {
+    height: 1;
+    padding: 0 2;
+    color: #d97757;
+    text-style: italic;
+    background: #161617;
+    display: none;
+}
+
+#thinking.active {
+    display: block;
+}
+
+/* ================== Input area ================== */
+
+#bottom-bar {
+    dock: bottom;
+    height: auto;
+    background: #161617;
+}
+
+#input-wrap {
+    background: #161617;
+    padding: 0 1;
+    height: 3;
+}
+
+#input-frame {
+    border: round #3a3a3c;
+    background: #1c1c1d;
+    padding: 0 1;
+    height: 3;
+}
+
+#input-frame:focus-within {
+    border: round #b56641;
+}
+
+#prompt-glyph {
+    width: 2;
+    color: #d97757;
+    text-style: bold;
+    content-align: left middle;
+    height: 1;
+}
+
+#prompt-input {
+    background: #1c1c1d;
+    color: #e8e8e8;
+    border: none;
+    padding: 0;
+    height: 1;
+}
+
+#prompt-input:focus {
+    background: #1c1c1d;
+    border: none;
+}
+
+/* ================== Slash command palette ================== */
+
+#palette {
+    background: #1c1c1d;
+    border: round #b56641;
+    padding: 0 1;
+    margin: 0 1 0 1;
+    height: auto;
+    max-height: 12;
+    display: none;
+}
+
+#palette.visible {
+    display: block;
+}
+
+/* @-mention popover (file picker) */
+
+#mentions {
+    background: #1c1c1d;
+    border: round #3a3a3c;
+    padding: 0 1;
+    margin: 0 1 0 1;
+    height: auto;
+    max-height: 8;
+    display: none;
+}
+
+#mentions.visible {
+    display: block;
+}
+
+/* ================== Status footer ================== */
+
+#status {
+    height: 2;
+    background: #161617;
+    color: #7a7a7d;
+    padding: 0 1;
+    border-top: solid #2a2a2c;
+}
+
+/* ================== Misc utility classes ================== */
+
+.dim    { color: #7a7a7d; }
+.warn   { color: #d8a657; }
+.ok     { color: #87b87f; }
+.accent { color: #d97757; }
+.bold   { text-style: bold; }
