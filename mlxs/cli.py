@@ -2845,8 +2845,9 @@ def _cmd_train(argv: list[str]) -> int:
 
 
 def _cmd_gen(argv: list[str]) -> int:
+    from mlxs.models_registry import resolve as _resolve_alias
     ap = argparse.ArgumentParser(prog="mlx generate", description="One-shot MTP generation")
-    ap.add_argument("--model", default="mlx-community/Qwen3.5-27B-4bit")
+    ap.add_argument("--model", default=_resolve_alias("qwen"))
     ap.add_argument("--weights", default=None, help="Path to mtp_weights.safetensors")
     ap.add_argument("--prompt", required=True)
     ap.add_argument("--max-tokens", type=int, default=256)

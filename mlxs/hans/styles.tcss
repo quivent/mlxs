@@ -11,11 +11,19 @@ Screen {
 
 #header {
     dock: top;
-    height: 7;
+    height: 9;
     background: #161617;
     color: #7a7a7d;
     padding: 1 1;
-    border-bottom: solid #2a2a2c;
+    border-bottom: solid #2d5f7a;
+}
+
+#hints {
+    height: 1;
+    background: #161617;
+    color: #7a7a7d;
+    padding: 0 2;
+    margin: 0 0 1 0;
 }
 
 /* ================== Conversation pane ================== */
@@ -91,19 +99,19 @@ Screen {
 }
 
 #input-frame {
-    border: round #3a3a3c;
+    border: round #2d5f7a;
     background: #1c1c1d;
     padding: 0 1;
     height: 3;
 }
 
 #input-frame:focus-within {
-    border: round #b56641;
+    border: round #c9a961;
 }
 
 #prompt-glyph {
     width: 2;
-    color: #d97757;
+    color: #c9a961;
     text-style: bold;
     content-align: left middle;
     height: 1;
@@ -154,6 +162,15 @@ Screen {
     display: block;
 }
 
+/* ================== Context-window footer ================== */
+
+#ctxbar {
+    height: 1;
+    background: #161617;
+    color: #7a7a7d;
+    padding: 0 1;
+}
+
 /* ================== Status footer ================== */
 
 #status {
@@ -161,7 +178,7 @@ Screen {
     background: #161617;
     color: #7a7a7d;
     padding: 0 1;
-    border-top: solid #2a2a2c;
+    border-top: solid #2d5f7a;
 }
 
 /* ================== Misc utility classes ================== */

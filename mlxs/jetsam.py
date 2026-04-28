@@ -57,12 +57,14 @@ _THRESHOLD_CRITICAL = 15
 _ACTION_COOLDOWN_S = 30.0
 
 # Heavy-model proactive eviction — kick in at WARN if a server is at least
-# this big AND its alias matches the heavy-preset substring set. The 70B at
-# 4-bit comfortably blows past 30 GB resident; 27B/33B presets sit a bit
-# lower but still get hit by KV regrowth, so the substring match is the
-# real trigger and the RSS floor is just belt-and-braces.
+# this big AND its alias matches the heavy-preset substring set. With the
+# wired Metal cap raised to 95 GiB, 70B at 4-bit (≈37 GB resident) has the
+# headroom it needs and proactive eviction would do more harm than good
+# (kills the model when it's actually fine). 27B/33B presets sit lower
+# but still get hit by KV regrowth, so the substring match is the real
+# trigger and the RSS floor is just belt-and-braces.
 _PROACTIVE_RSS_FLOOR_GB = 30.0
-_HEAVY_NAME_SUBSTRINGS = ("70b", "33b", "34b", "27b")
+_HEAVY_NAME_SUBSTRINGS = ("33b", "34b", "27b")
 
 # Cooldown between auto-resume attempts — give the just-respawned model
 # time to actually load weights before another resume sweep fires.

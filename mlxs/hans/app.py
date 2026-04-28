@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import random
+import re
+import shlex
+import shutil
+import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 try:
     from textual.app import App, ComposeResult
@@ -25,6 +33,319 @@ except ModuleNotFoundError as e:  # pragma: no cover
 
 
 # --------------------------------------------------------------------------
+# Backend discovery + launch
+# --------------------------------------------------------------------------
+
+
+_SCAN_PORTS = (8081, 8082, 8083, 8084, 8085, 8087, 8088, 8089)
+
+
+def _classify_model(model_id: str) -> Optional[str]:
+    """Return 'qwen' if the model_id is a qwen/huihui 27B, 'llama' if it's
+    Llama-3.3-70B, else None (skipping the small llamas-1B/3B drafters).
+    """
+    s = (model_id or "").lower()
+    if "qwen" in s or "huihui" in s:
+        return "qwen"
+    if ("llama-3.3" in s) or ("llama" in s and "70b" in s) or ("llama" in s and "70-b" in s):
+        return "llama"
+    return None
+
+
+def _port_alive(port: int, timeout: float = 0.4) -> bool:
+    """True if either /health (mlxs) or /v1/models (any OpenAI-compat
+    server, including llama.cpp's llama-server) on `port` responds 2xx.
+    """
+    for path in ("/health", "/v1/models"):
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}{path}", timeout=timeout
+            ) as r:
+                if 200 <= r.status < 300:
+                    return True
+        except (urllib.error.URLError, OSError):
+            continue
+    return False
+
+
+def _parse_serve_args(cmdline: str) -> dict[str, str]:
+    """Extract `--model` and `--port` from a server cmdline.
+
+    Handles both mlxs (`mlxs serve --fg --model X --port Y`) and llama.cpp
+    (`llama-server -m X --port Y` or `--model X`).
+    """
+    parts = cmdline.split()
+    out: dict[str, str] = {}
+    for i, tok in enumerate(parts):
+        if i + 1 >= len(parts):
+            continue
+        if tok in ("--model", "-m"):
+            out["model"] = parts[i + 1]
+        elif tok in ("--port", "-p"):
+            out["port"] = parts[i + 1]
+    return out
+
+
+def _scan_processes() -> list[tuple[int, str, str]]:
+    """Return (port, label, model_id) tuples for every running mlxs/llama.cpp
+    server we can identify via `ps` cmdlines.
+    """
+    found: list[tuple[int, str, str]] = []
+    try:
+        out = subprocess.run(
+            ["ps", "-eo", "command"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return found
+    for line in out.stdout.splitlines():
+        is_mlxs = ("mlxs serve --fg" in line) or ("mlxs.serve" in line)
+        is_llamacpp = (
+            "llama-server" in line
+            or "llama_server" in line
+            or "/llama.cpp/" in line
+        )
+        if not (is_mlxs or is_llamacpp):
+            continue
+        flags = _parse_serve_args(line)
+        model = flags.get("model", "")
+        port_s = flags.get("port", "")
+        if not model:
+            continue
+        label = _classify_model(model)
+        if not label:
+            continue
+        try:
+            port = int(port_s) if port_s else (8080 if is_llamacpp else 0)
+        except ValueError:
+            continue
+        if not port:
+            continue
+        if not _port_alive(port):
+            continue
+        found.append((port, label, model))
+    return found
+
+
+def _scan_ports_via_http() -> Optional[tuple[int, str, str]]:
+    """Probe each known port for OpenAI-compatible /v1/models. Used as a
+    fallback when ps-based detection misses (e.g. a server we don't have a
+    cmdline pattern for, or when /proc isn't readable).
+
+    Heuristic for the alias-registry-vs-loaded-model issue: if the response
+    has a single entry, trust it. If multiple, take the LAST one — that's
+    the loaded model in mlxs and benign in llama.cpp (which only returns
+    one anyway).
+    """
+    for port in _SCAN_PORTS:
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/v1/models", timeout=0.4
+            ) as r:
+                data = json.loads(r.read().decode("utf-8", errors="replace"))
+        except (urllib.error.URLError, OSError, ValueError):
+            continue
+        entries = data.get("data") or []
+        if not entries:
+            continue
+        candidate = entries[-1].get("id") or ""
+        if len(entries) == 1:
+            candidate = entries[0].get("id") or candidate
+        label = _classify_model(candidate)
+        if label:
+            return (port, label, candidate)
+        # Last entry didn't classify; try ANY entry (covers weird orderings)
+        for e in entries:
+            mid = e.get("id") or ""
+            label = _classify_model(mid)
+            if label:
+                return (port, label, mid)
+    return None
+
+
+def find_backend() -> Optional[tuple[int, str, str]]:
+    """Find a running qwen or llama-70B OpenAI-compat server.
+
+    Order:
+      1. `ps`-based scan (precise — catches mlxs and llama.cpp by name)
+      2. `/v1/models` HTTP probe across known ports (universal fallback)
+    Returns (port, label, model_id) or None.
+    """
+    procs = _scan_processes()
+    if procs:
+        return procs[0]
+    return _scan_ports_via_http()
+
+
+# --------------------------------------------------------------------------
+# Cooperative-grammar tool execution
+# --------------------------------------------------------------------------
+
+
+_TOOL_NAMES = ("ls", "find", "grep", "read", "write")
+_READONLY_TOOLS = ("ls", "find", "grep", "read")
+_MAX_TOOL_ROUNDS = 4  # cap auto-loop depth per user turn
+
+# Backtick-extraction regex: anything inside a single pair of backticks on a
+# single line. The model is instructed to write commands this way.
+_BACKTICK_RX = re.compile(r"`([^`\n]+)`")
+
+
+def _parse_tool_args(name: str, args: list[str]) -> Optional[dict[str, Any]]:
+    """Map a tokenized command line to a kwargs dict for fn_tools.call_tool().
+
+    Returns None if the command is malformed (e.g. missing required args),
+    in which case the caller treats it as not-a-tool-call.
+    """
+    if name == "ls":
+        kwargs: dict[str, Any] = {}
+        positional: list[str] = []
+        for a in args:
+            if a == "--hidden":
+                kwargs["hidden"] = True
+            elif a.startswith("--"):
+                continue
+            else:
+                positional.append(a)
+        if positional:
+            kwargs["path"] = positional[0]
+        return kwargs
+    if name == "find":
+        if not args:
+            return None
+        kwargs = {"pattern": args[0]}
+        if len(args) >= 2:
+            kwargs["root"] = args[1]
+        if len(args) >= 3:
+            try:
+                kwargs["max_results"] = int(args[2])
+            except ValueError:
+                pass
+        return kwargs
+    if name == "grep":
+        kwargs = {}
+        positional = []
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-i", "--case-insensitive"):
+                kwargs["case_insensitive"] = True
+            elif a == "--include" and i + 1 < len(args):
+                kwargs["include"] = args[i + 1]
+                i += 1
+            elif a.startswith("--"):
+                pass
+            else:
+                positional.append(a)
+            i += 1
+        if not positional:
+            return None
+        kwargs["pattern"] = positional[0]
+        if len(positional) >= 2:
+            kwargs["path"] = positional[1]
+        return kwargs
+    if name == "read":
+        if not args:
+            return None
+        kwargs = {"path": args[0]}
+        if len(args) >= 2:
+            try:
+                kwargs["offset"] = int(args[1])
+            except ValueError:
+                pass
+        if len(args) >= 3:
+            try:
+                kwargs["limit"] = int(args[2])
+            except ValueError:
+                pass
+        return kwargs
+    if name == "write":
+        if len(args) < 2:
+            return None
+        kwargs = {"path": args[0], "content": args[1]}
+        if len(args) >= 3 and args[2] == "--append":
+            kwargs["append"] = True
+        return kwargs
+    return None
+
+
+def _extract_tool_calls(text: str) -> list[tuple[str, dict[str, Any], str]]:
+    """Scan an assistant message for backticked tool invocations.
+
+    Returns a list of (name, kwargs, raw_cmd) tuples. Skips backticks that
+    aren't recognizable as one of the five primitives.
+    """
+    out: list[tuple[str, dict[str, Any], str]] = []
+    for m in _BACKTICK_RX.findall(text or ""):
+        cmd = m.strip()
+        try:
+            parts = shlex.split(cmd)
+        except ValueError:
+            continue
+        if not parts or parts[0] not in _TOOL_NAMES:
+            continue
+        kwargs = _parse_tool_args(parts[0], parts[1:])
+        if kwargs is None:
+            continue
+        out.append((parts[0], kwargs, cmd))
+    return out
+
+
+def _format_tool_result(name: str, result: dict) -> str:
+    """Render a fn_tools result into a compact text block for the assistant
+    to consume on the next turn.
+    """
+    if "error" in result:
+        return f"error: {result['error']}"
+    if name == "ls":
+        entries = result.get("entries") or []
+        rows = []
+        for e in entries:
+            tag = "/" if e.get("type") == "dir" else ""
+            sz = e.get("size", 0)
+            rows.append(f"  {e.get('name','?')}{tag}\t{sz}")
+        return f"{result.get('path','?')}  ({result.get('count',0)} entries)\n" + "\n".join(rows)
+    if name == "find":
+        matches = result.get("matches") or []
+        head = f"{len(matches)} match(es) for {result.get('pattern','?')}"
+        if result.get("truncated"):
+            head += " [truncated]"
+        return head + "\n" + "\n".join(f"  {p}" for p in matches[:50])
+    if name == "grep":
+        matches = result.get("matches") or []
+        head = f"{len(matches)} hit(s) for /{result.get('pattern','?')}/"
+        if result.get("truncated"):
+            head += " [truncated]"
+        rows = [
+            f"  {m.get('file','?')}:{m.get('line','?')}  {m.get('text','')}"
+            for m in matches[:60]
+        ]
+        return head + "\n" + "\n".join(rows)
+    if name == "read":
+        total = result.get("total_lines")
+        ret = result.get("returned")
+        head = f"{result.get('path','?')}  ({ret}/{total} lines from offset {result.get('offset',0)})"
+        return head + "\n" + (result.get("content") or "")
+    if name == "write":
+        return (
+            f"wrote {result.get('bytes',0)} bytes "
+            f"({result.get('mode','?')}) to {result.get('path','?')}"
+        )
+    return json.dumps(result)
+
+
+def _execute_tool(name: str, kwargs: dict[str, Any]) -> dict:
+    """Dispatch through mlxs.fn_tools.call_tool. Returns the raw result dict."""
+    try:
+        from mlxs.fn_tools import call_tool
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"fn_tools unavailable: {e}"}
+    return call_tool(name, kwargs)
+
+
+# --------------------------------------------------------------------------
 # Constants
 # --------------------------------------------------------------------------
 
@@ -35,6 +356,7 @@ MODEL_NAME = "llama-3.3-70b-instruct"
 MODEL_EFFORT = "local inference · mlxs routing"
 
 CAPTAIN_ART = (
+    "  ▄▄██████▄▄  \n"
     "  ▄▄▄▄▄▄▄▄▄▄  \n"
     " █▀▀▀▀▀▀▀▀▀▀█ \n"
     " █  ██    ██ █\n"
@@ -42,6 +364,18 @@ CAPTAIN_ART = (
     " █▄▄▄▄▄▄▄▄▄▄█ \n"
     "  █  █  █  █  "
 )
+
+WELCOME_BANNER = (
+    " ╻ ╻┏━┓┏┓╻┏━┓  ┏━╸┏━┓╺┳┓┏━╸\n"
+    " ┣━┫┣━┫┃┗┫┗━┓  ┃  ┃ ┃ ┃┃┣╸ \n"
+    " ╹ ╹╹ ╹╹ ╹┗━┛  ┗━╸┗━┛╺┻┛┗━╸"
+)
+
+# Nautical palette — brass for captain rank, sea blue for depth
+BRASS = "#c9a961"
+SEA   = "#4a7a9e"
+FOAM  = "#7fb3c9"
+WHEEL = "⎈"   # ship's wheel glyph
 
 CANNED_REPLY = (
     "Standing by, Captain. Streaming wiring is next — this turn is a "
@@ -51,23 +385,24 @@ CANNED_REPLY = (
 )
 
 SLASH_COMMANDS = [
-    ("/help",   "Show available commands"),
-    ("/clear",  "Clear the conversation"),
-    ("/exit",   "Exit mlx hans"),
-    ("/model",  "Switch model"),
-    ("/cost",   "Show token / cost summary"),
+    ("/help",    "Show available commands"),
+    ("/clear",   "Clear the conversation"),
+    ("/context", "Show the loaded system-prompt context"),
+    ("/exit",    "Exit mlx hans"),
+    ("/model",   "Switch model"),
+    ("/cost",    "Show token / cost summary"),
     ("/compact", "Compact prior turns"),
     ("/init",   "Initialize project context"),
     ("/login",  "Sign in to Anthropic"),
 ]
 
 THINKING_FRAMES = [
-    "✶  Thinking",
-    "✷  Thinking.",
-    "✸  Thinking..",
-    "✹  Thinking...",
-    "✺  Thinking..",
-    "✹  Thinking.",
+    "⎈  Charting course",
+    "⎈  Charting course.",
+    "⎈  Charting course..",
+    "⎈  Charting course...",
+    "⎈  Charting course..",
+    "⎈  Charting course.",
 ]
 
 
@@ -82,23 +417,88 @@ class HeaderBar(Static):
     def render(self):
         from rich.table import Table
         home = os.path.expanduser("~")
-        left = f"[#d97757]{CAPTAIN_ART}[/#d97757]"
+        # Captain: brass cap-band row, rust body
+        cap_band = f"[{BRASS}]  ▄▄██████▄▄  [/{BRASS}]\n"
+        body = "\n".join(CAPTAIN_ART.splitlines()[1:])
+        left = cap_band + f"[#d97757]{body}[/#d97757]"
+        center = (
+            f"[{BRASS}]{WHEEL}[/{BRASS}]  "
+            f"[#7a7a7d]Welcome aboard[/#7a7a7d]  "
+            f"[{BRASS}]{WHEEL}[/{BRASS}]\n"
+            f"[#d97757]{WELCOME_BANNER}[/#d97757]\n"
+            f"[{SEA}]∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿[/{SEA}]"
+        )
         right_top = (
+            f"[{BRASS}]{WHEEL}[/{BRASS}] "
             f"[b #e8e8e8]Hans Code[/b #e8e8e8] "
             f"[#a0a0a0]v{VERSION}[/#a0a0a0]"
         )
         right_mid = f"[#d97757]{MODEL_EFFORT}[/#d97757]"
-        right_bot = f"[#d97757]{home}[/#d97757]"
+        right_bot = f"[{FOAM}]⚓[/{FOAM}] [#d97757]{home}[/#d97757]"
         right = f"{right_top}\n{right_mid}\n{right_bot}"
         tbl = Table.grid(expand=True, padding=(0, 2))
         tbl.add_column(justify="left", no_wrap=True)
-        tbl.add_column(justify="left", ratio=1, no_wrap=True)
-        tbl.add_row(left, right)
+        tbl.add_column(justify="center", ratio=1, no_wrap=True)
+        tbl.add_column(justify="left", no_wrap=True)
+        tbl.add_row(left, center, right)
         return tbl
 
 
+class ContextBar(Static):
+    """Visual context-window usage bar.
+
+    Three regions: system-prompt usage (FOAM blue), chat usage (accent
+    orange), unused (dim). All values are token-estimated as chars/4 for
+    speed; close enough for a budget gauge.
+    """
+
+    DEFAULT_MAX_CONTEXT = 32768  # matches the hive-qwen / default profile --max-context
+
+    def render(self):
+        app = self.app
+        max_ctx = self.DEFAULT_MAX_CONTEXT
+        sys_chars = len(getattr(app, "context_text", "") or "")
+        msgs = getattr(app, "messages", []) or []
+        chat_chars = sum(
+            len(m.get("content", "") or "")
+            for m in msgs
+            if m.get("role") != "system"
+        )
+        sys_tok = sys_chars // 4
+        chat_tok = chat_chars // 4
+        total_tok = sys_tok + chat_tok
+
+        width = 36
+        sys_cells = max(0, min(width, int(round(width * sys_tok / max_ctx))))
+        chat_cells = max(0, min(width - sys_cells, int(round(width * chat_tok / max_ctx))))
+        empty_cells = max(0, width - sys_cells - chat_cells)
+        # Force at least 1 cell when sys is non-zero, so a loaded context is
+        # always visible even if it's tiny relative to the window.
+        if sys_tok > 0 and sys_cells == 0 and width > 0:
+            sys_cells = 1
+            empty_cells = max(0, empty_cells - 1)
+
+        bar = (
+            f"[{FOAM}]{'█' * sys_cells}[/{FOAM}]"
+            f"[#d97757]{'█' * chat_cells}[/#d97757]"
+            f"[#3a3a3c]{'░' * empty_cells}[/#3a3a3c]"
+        )
+        ctx_name = getattr(app, "context_name", None) or "none"
+        active_dot = (
+            f"[#87b87f]●[/#87b87f]" if sys_tok > 0
+            else f"[#d8a657]●[/#d8a657]"
+        )
+        return (
+            f"{active_dot} [#7a7a7d]ctx[/#7a7a7d] {bar}  "
+            f"[{FOAM}]sys {sys_tok:,}t[/{FOAM}] · "
+            f"[#d97757]chat {chat_tok:,}t[/#d97757] · "
+            f"[#a0a0a0]{total_tok:,}/{max_ctx:,}[/#a0a0a0]  "
+            f"[#7a7a7d]({ctx_name})[/#7a7a7d]"
+        )
+
+
 class StatusBar(Static):
-    """Bottom status row: model, tokens, hints."""
+    """Bottom status row: backend state, tokens, hints."""
 
     tokens: reactive[int] = reactive(0)
 
@@ -107,14 +507,32 @@ class StatusBar(Static):
         # Random reasonable token count so it looks alive
         self.tokens = random.randint(1100, 4800)
 
+    def _backend_segment(self) -> str:
+        """Read live backend state from the App and format a colored label."""
+        app = self.app
+        port = getattr(app, "backend_port", None)
+        label = getattr(app, "backend_label", None)
+        state = getattr(app, "backend_state", "detecting")
+        ctx = getattr(app, "context_name", None)
+        if port and label:
+            dot = "[#87b87f]●[/#87b87f]"
+            ctx_tag = f"  [#7a7a7d]ctx:{ctx}[/#7a7a7d]" if ctx else "  [#d8a657]ctx:none[/#d8a657]"
+            return f"{dot}  [{SEA}]{label} :{port}[/{SEA}]{ctx_tag}"
+        if state == "starting":
+            return f"[#d8a657]●[/#d8a657]  [{SEA}]starting…[/{SEA}]"
+        if state == "failed":
+            return f"[#d97757]●[/#d97757]  [{SEA}]no backend[/{SEA}]"
+        return f"[#a0a0a0]●[/#a0a0a0]  [{SEA}]detecting…[/{SEA}]"
+
     def render(self):
         from rich.table import Table
         tbl = Table.grid(expand=True)
         tbl.add_column(justify="left", no_wrap=True)
         tbl.add_column(justify="right", ratio=1, no_wrap=True)
         left = (
+            f"[{FOAM}]⚓[/{FOAM}]  "
             f"[#a0a0a0]{self.tokens:,}t[/#a0a0a0]  "
-            f"[#87b87f]●[/#87b87f]"
+            f"{self._backend_segment()}"
         )
         right = "[#7a7a7d]^C exit · / cmd · @ file · ↑ hist[/#7a7a7d]"
         tbl.add_row(left, right)
@@ -350,15 +768,35 @@ class HansApp(App):
         super().__init__()
         self.history: list[str] = []
         self.hist_idx: int = -1
+        # Backend state — populated on mount via _init_backend()
+        self.backend_port: Optional[int] = None
+        self.backend_label: Optional[str] = None  # "qwen" or "llama"
+        self.backend_model_id: str = ""
+        self.backend_state: str = "detecting"  # detecting | starting | ready | failed
+        self.context_name: Optional[str] = None  # e.g. "tooling-qwen"
+        self.context_text: str = ""              # full system-prompt content
+        # Multi-turn message history sent to the API. Reset whenever the
+        # backend changes so the system message at index 0 stays correct.
+        self.messages: list[dict] = []
 
     # ---- compose ----------------------------------------------------------
 
     def compose(self) -> ComposeResult:
         yield HeaderBar(id="header")
 
+        yield Static(
+            f"[{BRASS}]{WHEEL}[/{BRASS}]  [#7a7a7d]"
+            "[#d97757]/help[/#d97757] for shortcuts   "
+            "[#d97757]/[/#d97757] for the command palette   "
+            "[#d97757]@[/#d97757] to mention a file   "
+            "[#d97757]Ctrl+C[/#d97757] twice to exit"
+            "[/#7a7a7d]",
+            id="hints",
+        )
+
         with Vertical(id="input-wrap"):
             with Horizontal(id="input-frame"):
-                yield Label("›", id="prompt-glyph")
+                yield Label(WHEEL, id="prompt-glyph")
                 yield Input(
                     placeholder="Try \"how does this codebase work?\"",
                     id="prompt-input",
@@ -369,27 +807,173 @@ class HansApp(App):
         yield VerticalScroll(id="conversation")
         yield ThinkingIndicator(id="thinking")
 
+        yield ContextBar(id="ctxbar")
         yield StatusBar(id="status")
 
     # ---- lifecycle --------------------------------------------------------
 
     def on_mount(self) -> None:
-        # Seed conversation with a soft welcome — mirrors Claude Code's
-        # empty-state hint without being noisy.
-        conv = self.query_one("#conversation", VerticalScroll)
-        conv.mount(
-            Static(
-                "[#d97757]✻ Welcome to hans[/#d97757]\n"
-                "[#7a7a7d]\n"
-                "  [#d97757]/help[/#d97757] for shortcuts\n"
-                "  [#d97757]/[/#d97757] for the command palette\n"
-                "  [#d97757]@[/#d97757] to mention a file\n"
-                "  [#d97757]Ctrl+C[/#d97757] twice to exit\n"
-                "[/#7a7a7d]",
-                classes="dim",
-            )
-        )
         self.query_one("#prompt-input", Input).focus()
+        # Kick off backend detection / launch off the event loop
+        self.run_worker(self._init_backend(), exclusive=True)
+
+    # ---- backend lifecycle ------------------------------------------------
+
+    def _post_status(self, text: str, tone: str = "info") -> None:
+        """Drop a one-line status into the conversation pane."""
+        color = {
+            "info": FOAM,
+            "ok":   "#87b87f",
+            "warn": "#d8a657",
+            "err":  "#d97757",
+        }.get(tone, FOAM)
+        conv = self.query_one("#conversation", VerticalScroll)
+        conv.mount(Static(f"[{color}]⎈ {text}[/{color}]", classes="dim"))
+        conv.scroll_end(animate=False)
+
+    def _load_tooling_context(self) -> None:
+        """Load the matching tooling-<label>.md as the system prompt and seed
+        self.messages with it. Runs once after the backend label is known.
+        """
+        if not self.backend_label:
+            return
+        ctx_name = f"tooling-{self.backend_label}"
+        try:
+            from mlxs.context import read_context
+            text = read_context(ctx_name)
+        except Exception:  # noqa: BLE001
+            text = None
+        if not text:
+            self.context_name = None
+            self.context_text = ""
+            return
+        self.context_name = ctx_name
+        self.context_text = text
+        # Seed the system message at index 0; preserve any user/assistant
+        # turns the user already typed during cold-start.
+        non_system = [m for m in self.messages if m.get("role") != "system"]
+        self.messages = [{"role": "system", "content": text}] + non_system
+
+    async def _init_backend(self) -> None:
+        backend = find_backend()
+        if backend:
+            self.backend_port, self.backend_label, self.backend_model_id = backend
+            self.backend_state = "ready"
+            self._load_tooling_context()
+            ctx_tag = (
+                f" · context: {self.context_name}.md ({len(self.context_text)} chars)"
+                if self.context_name else " · context: none"
+            )
+            self._post_status(
+                f"Connected to {self.backend_label} on port {self.backend_port} "
+                f"({self.backend_model_id}){ctx_tag}",
+                tone="ok",
+            )
+            self._refresh_status_bar()
+            return
+
+        self.backend_state = "starting"
+        self._refresh_status_bar()
+        self._post_status(
+            "No qwen or llama-70B server running — starting qwen…",
+            tone="info",
+        )
+        await self._launch_backend("qwen")
+
+    async def _launch_backend(self, alias: str) -> None:
+        """Spawn a backend and poll until /health (or /v1/models) reports
+        ready. Surface progress as conversation status lines.
+
+        Launcher resolution order:
+          1. $MLXS_HANS_LAUNCH_CMD — explicit override (use a full shell-style
+             command, e.g. "llama-server -m ~/models/qwen.gguf --port 8081"
+             for a NixOS / Linux friend running llama.cpp).
+          2. `mlx serve <alias>` if `mlx` is on PATH (mlxs case on macOS).
+          3. Refuse and tell the user to start their server manually.
+        """
+        override = os.environ.get("MLXS_HANS_LAUNCH_CMD", "").strip()
+        if override:
+            cmd = shlex.split(os.path.expanduser(os.path.expandvars(override)))
+            display = override
+        elif shutil.which("mlx"):
+            cmd = ["mlx", "serve", alias]
+            display = " ".join(cmd)
+        else:
+            self.backend_state = "failed"
+            self._refresh_status_bar()
+            self._post_status(
+                "No `mlx` on PATH and no $MLXS_HANS_LAUNCH_CMD set. Start your "
+                "OpenAI-compatible server (e.g. `llama-server -m model.gguf "
+                "--port 8081`), then resend.",
+                tone="err",
+            )
+            return
+
+        self._post_status(f"spawning: {display}", tone="info")
+        try:
+            subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except (OSError, FileNotFoundError) as e:
+            self.backend_state = "failed"
+            self._refresh_status_bar()
+            self._post_status(f"failed to spawn `{display}`: {e}", tone="err")
+            return
+
+        # Poll up to 90 seconds. 27B Qwen typically loads in ~7s; the tooling
+        # ack adds another ~9s; allow generous headroom for slower machines.
+        deadline = 90
+        last_status = ""
+        for elapsed in range(deadline):
+            await asyncio.sleep(1)
+            backend = find_backend()
+            if backend:
+                self.backend_port, self.backend_label, self.backend_model_id = backend
+                self.backend_state = "ready"
+                self._load_tooling_context()
+                ctx_tag = (
+                    f" · context: {self.context_name}.md"
+                    if self.context_name else " · context: none"
+                )
+                self._post_status(
+                    f"{self.backend_label} ready on port {self.backend_port} "
+                    f"({elapsed + 1}s){ctx_tag}",
+                    tone="ok",
+                )
+                self._refresh_status_bar()
+                return
+            tick = elapsed + 1
+            if tick in (3, 8, 15, 30, 60):
+                msg = {
+                    3:  "loading weights…",
+                    8:  "compiling kernels (V5 mx.compile)…",
+                    15: "loading MTP bank…",
+                    30: "running tooling acknowledgment…",
+                    60: "still starting (this is unusually slow)…",
+                }[tick]
+                if msg != last_status:
+                    self._post_status(msg, tone="info")
+                    last_status = msg
+
+        self.backend_state = "failed"
+        self._refresh_status_bar()
+        self._post_status(
+            f"`mlx serve {alias}` did not become ready within {deadline}s — "
+            f"check `mlx log {alias}`",
+            tone="err",
+        )
+
+    def _refresh_status_bar(self) -> None:
+        """Update the bottom status row + context bar with live state."""
+        for sel, cls in (("#status", StatusBar), ("#ctxbar", ContextBar)):
+            try:
+                self.query_one(sel, cls).refresh()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---- input change → palette / mentions visibility --------------------
 
@@ -452,10 +1036,11 @@ class HansApp(App):
 
         conv.scroll_end(animate=False)
 
-        # Clear input, kick off thinking → canned reply
+        # Clear input, kick off thinking → real backend call
         self.query_one("#prompt-input", Input).value = ""
         self._show_thinking()
-        self.set_timer(1.0, self._emit_canned_reply)
+        self.messages.append({"role": "user", "content": text})
+        self.run_worker(self._send_chat(), exclusive=False)
 
     # ---- key handling for palette navigation ----------------------------
 
@@ -499,9 +1084,16 @@ class HansApp(App):
     def action_clear_conv(self) -> None:
         conv = self.query_one("#conversation", VerticalScroll)
         conv.remove_children()
+        # Preserve only the system message so the model keeps its tooling
+        # awareness across /clear.
+        self.messages = [m for m in self.messages if m.get("role") == "system"]
+        ctx_note = (
+            f" · context [b]{self.context_name}.md[/b] kept"
+            if self.context_name else ""
+        )
         conv.mount(
             Static(
-                "[#7a7a7d]Conversation cleared.[/#7a7a7d]",
+                f"[#7a7a7d]Conversation cleared.{ctx_note}[/#7a7a7d]",
                 classes="dim",
             )
         )
@@ -562,12 +1154,13 @@ class HansApp(App):
             return
         if cmd == "/help":
             help_body = (
-                "Available commands (placeholder):\n"
-                "  [#d97757]/help[/#d97757]    show this help\n"
-                "  [#d97757]/clear[/#d97757]   clear the conversation\n"
-                "  [#d97757]/exit[/#d97757]    exit mlx hans\n"
-                "  [#d97757]/model[/#d97757]   switch model (placeholder)\n"
-                "  [#d97757]/cost[/#d97757]    token / cost summary (placeholder)\n"
+                "Available commands:\n"
+                "  [#d97757]/help[/#d97757]     show this help\n"
+                "  [#d97757]/clear[/#d97757]    clear the conversation (keeps system context)\n"
+                "  [#d97757]/context[/#d97757]  show the loaded tooling context\n"
+                "  [#d97757]/exit[/#d97757]     exit mlx hans\n"
+                "  [#d97757]/model[/#d97757]    switch model (placeholder)\n"
+                "  [#d97757]/cost[/#d97757]     token / cost summary (placeholder)\n"
                 "\n"
                 "Keys: [#a0a0a0]Ctrl+C[/#a0a0a0] exit  ·  "
                 "[#a0a0a0]Ctrl+L[/#a0a0a0] clear  ·  "
@@ -575,6 +1168,27 @@ class HansApp(App):
                 "[#a0a0a0]↑/↓[/#a0a0a0] history"
             )
             conv.mount(AssistantTurn(help_body))
+            conv.scroll_end(animate=False)
+            return
+        if cmd == "/context":
+            if not self.context_name:
+                body = (
+                    "[#d8a657]No tooling context is loaded.[/#d8a657]\n"
+                    "  Backend label: "
+                    f"[#a0a0a0]{self.backend_label or 'unknown'}[/#a0a0a0]\n"
+                    "  Expected file: "
+                    f"[#a0a0a0]mlxs/contexts/tooling-{self.backend_label or '<label>'}.md[/#a0a0a0]"
+                )
+            else:
+                preview = "\n".join(self.context_text.splitlines()[:14])
+                body = (
+                    f"[#87b87f]Loaded:[/#87b87f] [b]{self.context_name}.md[/b] "
+                    f"[#7a7a7d]({len(self.context_text)} chars · sent as system "
+                    f"message at index 0)[/#7a7a7d]\n\n"
+                    f"[#7a7a7d]── first 14 lines ──[/#7a7a7d]\n"
+                    f"[#b8b8b8]{preview}[/#b8b8b8]"
+                )
+            conv.mount(AssistantTurn(body))
             conv.scroll_end(animate=False)
             return
 
@@ -596,13 +1210,180 @@ class HansApp(App):
         ind.stop()
 
     def _emit_canned_reply(self) -> None:
+        # Retained for backward-compat / testing; live path is _send_chat().
         self._hide_thinking()
         conv = self.query_one("#conversation", VerticalScroll)
         conv.mount(AssistantTurn(CANNED_REPLY))
-        # Bump the token counter a touch
         status = self.query_one("#status", StatusBar)
         status.tokens = status.tokens + random.randint(80, 240)
         conv.scroll_end(animate=False)
+
+    async def _run_tool_loop(self, last_assistant_text: str, depth: int = 0) -> None:
+        """Execute backticked tool calls in `last_assistant_text` and continue
+        the conversation with the results until the assistant stops emitting
+        commands or we hit `_MAX_TOOL_ROUNDS`.
+
+        Read-only primitives auto-execute. `write` is gated — for now we
+        surface an approval-pending status line and skip it.
+        """
+        if depth >= _MAX_TOOL_ROUNDS:
+            self._post_status(
+                f"tool-loop cap ({_MAX_TOOL_ROUNDS}) reached — pausing here.",
+                tone="warn",
+            )
+            return
+        calls = _extract_tool_calls(last_assistant_text)
+        if not calls:
+            return
+
+        conv = self.query_one("#conversation", VerticalScroll)
+        result_blocks: list[str] = []
+        for name, kwargs, raw in calls:
+            if name == "write":
+                # Gate writes — model still sees a result block but we don't
+                # execute. Surface a clear "needs approval" line.
+                self._post_status(
+                    f"write skipped (needs approval): {raw}",
+                    tone="warn",
+                )
+                result_blocks.append(f"$ {raw}\n[write paused — needs your approval. Resend with /approve to allow.]")
+                continue
+            result = await asyncio.to_thread(_execute_tool, name, kwargs)
+            body = _format_tool_result(name, result)
+            conv.mount(ToolCard(label=f"$ {raw}", body=body))
+            conv.scroll_end(animate=False)
+            result_blocks.append(f"$ {raw}\n{body}")
+
+        # Feed results back as a synthetic user turn. Standard OpenAI chat
+        # doesn't have a `tool` role without function-calling spec; using
+        # `user` keeps llama.cpp + mlxs both happy.
+        feedback = "\n\n".join(result_blocks)
+        self.messages.append({"role": "user", "content": feedback})
+        self._refresh_status_bar()
+
+        # Continue: ask the assistant to react to the tool output.
+        self._show_thinking()
+        next_text = await self._fetch_assistant_turn()
+        self._hide_thinking()
+        if next_text and not next_text.startswith("[err"):
+            conv.mount(AssistantTurn(next_text))
+            conv.scroll_end(animate=False)
+            self.messages.append({"role": "assistant", "content": next_text})
+            self._refresh_status_bar()
+            await self._run_tool_loop(next_text, depth=depth + 1)
+
+    async def _fetch_assistant_turn(self) -> Optional[str]:
+        """Single round-trip: post current self.messages, return text. Used by
+        the tool-loop continuation path so we don't recurse through the full
+        _send_chat workflow.
+        """
+        if self.backend_port is None or self.backend_label is None:
+            return None
+        path = "/v1/mtp/chat/completions" if self.backend_label == "qwen" else "/v1/chat/completions"
+        url = f"http://127.0.0.1:{self.backend_port}{path}"
+        body = json.dumps({
+            "model": self.backend_label,
+            "messages": list(self.messages),
+            "max_tokens": 1024,
+            "temperature": 0.0,
+            "stream": False,
+        }).encode("utf-8")
+
+        def _req() -> Optional[str]:
+            req = urllib.request.Request(
+                url, data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=300) as r:
+                    payload = json.loads(r.read().decode("utf-8", errors="replace"))
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                return f"[err: {type(exc).__name__}: {exc}]"
+            try:
+                msg = payload["choices"][0].get("message", {})
+                return (msg.get("content") or msg.get("reasoning") or "").strip() or "[empty response]"
+            except (KeyError, IndexError, TypeError):
+                return f"[malformed response: {str(payload)[:200]}]"
+
+        return await asyncio.to_thread(_req)
+
+    async def _send_chat(self) -> None:
+        """POST current message history to the running mlx server and render
+        the response into a new AssistantTurn. Mirrors `mlx chat <alias>`.
+
+        If the backend isn't ready yet (cold-start in progress), wait — the
+        thinking indicator stays on so the user knows the message was queued.
+        """
+        # Wait up to 90s for the backend to come up. Poll every 250 ms so the
+        # transition from "starting" → "ready" feels snappy.
+        waited = 0.0
+        while self.backend_port is None and self.backend_state != "failed" and waited < 90.0:
+            await asyncio.sleep(0.25)
+            waited += 0.25
+        if self.backend_port is None:
+            self._hide_thinking()
+            self._post_status(
+                "Backend never came up — try /clear and resend after `mlx status` looks healthy.",
+                tone="err",
+            )
+            return
+
+        # Prefer the MTP path for qwen (built-in speculative); standard path for llama.
+        path = "/v1/mtp/chat/completions" if self.backend_label == "qwen" else "/v1/chat/completions"
+        url = f"http://127.0.0.1:{self.backend_port}{path}"
+        body = json.dumps({
+            "model": self.backend_label or "default",
+            "messages": list(self.messages),
+            "max_tokens": 1024,
+            "temperature": 0.0,
+            "stream": False,
+        }).encode("utf-8")
+
+        def _do_request() -> tuple[Optional[str], Optional[int]]:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=300) as r:
+                    payload = json.loads(r.read().decode("utf-8", errors="replace"))
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                return (f"[err: {type(exc).__name__}: {exc}]", None)
+            try:
+                ch = payload["choices"][0]
+                msg = ch.get("message", {})
+                content = msg.get("content") or msg.get("reasoning") or ""
+                tokens = (payload.get("usage") or {}).get("completion_tokens")
+                return (content.strip() or "[empty response]", tokens)
+            except (KeyError, IndexError, TypeError):
+                return (f"[malformed response: {str(payload)[:200]}]", None)
+
+        text, tokens = await asyncio.to_thread(_do_request)
+        self._hide_thinking()
+        conv = self.query_one("#conversation", VerticalScroll)
+        conv.mount(AssistantTurn(text or "[empty]"))
+        conv.scroll_end(animate=False)
+        # Track the assistant turn in history so the next user message has
+        # context.
+        if text and not text.startswith("[err"):
+            self.messages.append({"role": "assistant", "content": text})
+        if tokens is not None:
+            try:
+                status = self.query_one("#status", StatusBar)
+                status.tokens = status.tokens + int(tokens)
+            except Exception:
+                pass
+        self._refresh_status_bar()
+
+        # Cooperative-grammar loop: if the assistant emitted backticked tool
+        # calls, execute the read-only ones and feed results back as a
+        # synthetic user turn so the model can continue reasoning. Cap depth
+        # to avoid runaway loops on a stuck model.
+        if text and not text.startswith("[err"):
+            await self._run_tool_loop(text)
 
 
 # --------------------------------------------------------------------------

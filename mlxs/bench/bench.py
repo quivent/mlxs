@@ -1017,9 +1017,10 @@ def main():
     parser = argparse.ArgumentParser(description="mlxs benchmark dispatcher")
     parser.add_argument("--mode", choices=["v7", "v5", "profile", "adaptive"], required=True,
                         help="Benchmark mode to run")
-    parser.add_argument("--model", default="mlx-community/Qwen3.5-27B-4bit",
+    from mlxs.models_registry import resolve as _resolve_alias
+    parser.add_argument("--model", default=_resolve_alias("qwen"),
                         help="Main model path or HuggingFace repo")
-    parser.add_argument("--draft-model", default="mlx-community/Qwen3.5-0.8B-MLX-4bit",
+    parser.add_argument("--draft-model", default=_resolve_alias("qwen-draft"),
                         help="Draft model for speculative decoding (v7 mode)")
     parser.add_argument("--prompt", default=None,
                         help="Generation prompt (uses mode-specific default if omitted)")

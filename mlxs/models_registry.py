@@ -27,15 +27,15 @@ _PRESETS: list[ModelPreset] = [
     # Qwen3.5 family — primary targets for MTP speculative decoding
     ModelPreset(
         alias="qwen",
-        repo="mlx-community/Qwen3.5-27B-4bit",
-        description="Qwen3.5-27B 4-bit — default MTP target",
-        tags=("qwen", "27b", "mtp"),
+        repo="~/models/Huihui-Qwen3.5-27B-abliterated-mlx-4bit",
+        description="Qwen3.5-27B Huihui (abliterated) MLX 4-bit — local; default MTP target",
+        tags=("qwen", "27b", "mtp", "abliterated", "local"),
     ),
     ModelPreset(
         alias="huihui",
-        repo="huihui-ai/Huihui-Qwen3.5-27B-abliterated",
-        description="Qwen3.5-27B abliterated (uncensored refusal-direction fine-tune)",
-        tags=("qwen", "27b", "mtp", "abliterated"),
+        repo="~/models/Huihui-Qwen3.5-27B-abliterated-mlx-4bit",
+        description="Qwen3.5-27B Huihui (abliterated) MLX 4-bit — local",
+        tags=("qwen", "27b", "mtp", "abliterated", "local"),
     ),
     ModelPreset(
         alias="qwen-small",
@@ -128,10 +128,14 @@ def by_backend(backend: str) -> list[ModelPreset]:
 
 
 def resolve(alias_or_repo: str) -> str:
-    """Resolve an alias to a full HF repo or local path. Pass-through for unknown values."""
+    """Resolve an alias to a full HF repo or local path. Pass-through for unknown values.
+
+    Local paths in repo= are expanded (~ → $HOME) so an mlx-backend preset can
+    reference an on-disk model directory the same way as an HF repo string.
+    """
     p = by_alias(alias_or_repo)
     if p is None:
-        return alias_or_repo
+        return os.path.expanduser(alias_or_repo) if alias_or_repo.startswith("~") else alias_or_repo
     if p.backend in ("llamacpp", "lithos"):
         return os.path.expanduser(p.path) if p.path else alias_or_repo
-    return p.repo
+    return os.path.expanduser(p.repo) if p.repo.startswith("~") or p.repo.startswith("/") else p.repo

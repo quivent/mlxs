@@ -198,6 +198,45 @@ def _patched_load(path_or_hf_repo, *a, **kw):
     except Exception as e:
         _err(f"warmup FAILED: {e}")
 
+    # Tooling context — load the alias-tailored doc and have the model
+    # acknowledge in one line. Tells Josh on spawn that the wire is clean.
+    # We substring-match because the alias env var is sometimes the resolved
+    # model basename (e.g. "Huihui-Qwen3.5-27B-abliterated-mlx-4bit") rather
+    # than the short alias ("qwen") the user typed.
+    def _pick_tooling(name: str) -> str | None:
+        n = (name or "").lower()
+        if any(k in n for k in ("qwen", "huihui")):
+            return "tooling-qwen"
+        if "llama" in n:
+            return "tooling-llama"
+        return None
+
+    try:
+        from mlxs.context import read_context as _read_ctx
+        _alias = (os.environ.get("_MLX_SERVE_ALIAS") or "").strip()
+        _ctx_name = _pick_tooling(_alias) or _pick_tooling(path_or_hf_repo)
+        if _ctx_name:
+            _ctx_text = _read_ctx(_ctx_name)
+            if _ctx_text:
+                from mlx_lm import generate as _gen
+                _prompt = tok.apply_chat_template(
+                    [
+                        {"role": "system", "content": _ctx_text},
+                        {"role": "user", "content":
+                         "One short line: confirm the tooling context is loaded "
+                         "and name two of the five primitives."},
+                    ],
+                    tokenize=False, add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+                t0 = time.time()
+                _ack = _gen(model, tok, prompt=_prompt, max_tokens=80, verbose=False)
+                _ack_line = (str(_ack or "").strip().splitlines() or [""])[0][:140]
+                _log(f"tooling: {green(_ctx_name)} loaded in "
+                     f"{green(f'{time.time()-t0:.1f}s')} — model says: {dim(_ack_line)}")
+    except Exception as e:
+        _warn(f"tooling-context ack skipped: {type(e).__name__}: {e}")
+
     return model, tok
 
 
@@ -494,7 +533,8 @@ def _resolve_model_argv() -> str:
 # REPL
 # ---------------------------------------------------------------------------
 
-_DEFAULT_MODEL = "mlx-community/Qwen3.5-27B-4bit"
+from mlxs.models_registry import resolve as _resolve_alias  # noqa: E402
+_DEFAULT_MODEL = _resolve_alias("qwen")
 _MTP_WEIGHTS = HERE / "safetensors" / "qwen3.5" / "mtp_weights_huihui.safetensors"
 MAX_TOKENS = 8192
 CONTEXT_TOKENS = 32768
