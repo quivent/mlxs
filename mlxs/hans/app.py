@@ -179,6 +179,32 @@ def find_backend() -> Optional[tuple[int, str, str]]:
     return _scan_ports_via_http()
 
 
+def probe_mtp_endpoint(port: int, timeout: float = 1.5) -> bool:
+    """Return True iff the server on `port` exposes
+    `/v1/mtp/chat/completions` (mlxs only — llama.cpp does not).
+
+    We POST a deliberately-malformed body so the server short-circuits on
+    validation: mlxs returns 400 or 503 (route exists, body bad), llama.cpp
+    returns 404 (route does not exist). Either way no generation runs.
+    """
+    body = b'{"messages":[],"max_tokens":1}'
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/mtp/chat/completions",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            # 200/2xx means the route handled the (empty) body somehow.
+            return 200 <= r.status < 600 and r.status != 404
+    except urllib.error.HTTPError as e:
+        # Any non-404 HTTP error means the route exists and rejected the body.
+        return e.code != 404
+    except (urllib.error.URLError, OSError):
+        return False
+
+
 # --------------------------------------------------------------------------
 # Cooperative-grammar tool execution
 # --------------------------------------------------------------------------
@@ -773,6 +799,7 @@ class HansApp(App):
         self.backend_label: Optional[str] = None  # "qwen" or "llama"
         self.backend_model_id: str = ""
         self.backend_state: str = "detecting"  # detecting | starting | ready | failed
+        self.backend_supports_mtp: bool = False  # mlxs has /v1/mtp/...; llama.cpp doesn't
         self.context_name: Optional[str] = None  # e.g. "tooling-qwen"
         self.context_text: str = ""              # full system-prompt content
         # Multi-turn message history sent to the API. Reset whenever the
@@ -898,14 +925,21 @@ class HansApp(App):
         if backend:
             self.backend_port, self.backend_label, self.backend_model_id = backend
             self.backend_state = "ready"
+            # Probe whether the server exposes /v1/mtp/chat/completions
+            # (mlxs only). On llama.cpp this returns False and we use the
+            # standard endpoint for everyone — keeps Hans portable.
+            self.backend_supports_mtp = await asyncio.to_thread(
+                probe_mtp_endpoint, self.backend_port
+            )
             self._load_tooling_context()
             ctx_tag = (
                 f" · context: {self.context_name}.md ({len(self.context_text)} chars)"
                 if self.context_name else " · context: none"
             )
+            mtp_tag = " · MTP" if self.backend_supports_mtp else " · stock"
             self._post_status(
                 f"Connected to {self.backend_label} on port {self.backend_port} "
-                f"({self.backend_model_id}){ctx_tag}",
+                f"({self.backend_model_id}){mtp_tag}{ctx_tag}",
                 tone="ok",
             )
             self._refresh_status_bar()
@@ -973,14 +1007,18 @@ class HansApp(App):
             if backend:
                 self.backend_port, self.backend_label, self.backend_model_id = backend
                 self.backend_state = "ready"
+                self.backend_supports_mtp = await asyncio.to_thread(
+                    probe_mtp_endpoint, self.backend_port
+                )
                 self._load_tooling_context()
                 ctx_tag = (
                     f" · context: {self.context_name}.md"
                     if self.context_name else " · context: none"
                 )
+                mtp_tag = " · MTP" if self.backend_supports_mtp else " · stock"
                 self._post_status(
                     f"{self.backend_label} ready on port {self.backend_port} "
-                    f"({elapsed + 1}s){ctx_tag}",
+                    f"({elapsed + 1}s){mtp_tag}{ctx_tag}",
                     tone="ok",
                 )
                 self._refresh_status_bar()
@@ -1318,7 +1356,11 @@ class HansApp(App):
         """
         if self.backend_port is None or self.backend_label is None:
             return None
-        path = "/v1/mtp/chat/completions" if self.backend_label == "qwen" else "/v1/chat/completions"
+        path = (
+            "/v1/mtp/chat/completions"
+            if (self.backend_label == "qwen" and self.backend_supports_mtp)
+            else "/v1/chat/completions"
+        )
         url = f"http://127.0.0.1:{self.backend_port}{path}"
         body = json.dumps({
             "model": self.backend_label,
@@ -1368,8 +1410,13 @@ class HansApp(App):
             )
             return
 
-        # Prefer the MTP path for qwen (built-in speculative); standard path for llama.
-        path = "/v1/mtp/chat/completions" if self.backend_label == "qwen" else "/v1/chat/completions"
+        # Prefer the MTP path only if the server actually exposes it. This
+        # makes Hans portable to llama.cpp (which doesn't have /v1/mtp/...).
+        path = (
+            "/v1/mtp/chat/completions"
+            if (self.backend_label == "qwen" and self.backend_supports_mtp)
+            else "/v1/chat/completions"
+        )
         url = f"http://127.0.0.1:{self.backend_port}{path}"
         body = json.dumps({
             "model": self.backend_label or "default",
