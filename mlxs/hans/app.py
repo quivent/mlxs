@@ -31,15 +31,16 @@ except ModuleNotFoundError as e:  # pragma: no cover
 STYLES_PATH = str(Path(__file__).with_name("styles.tcss"))
 
 VERSION = "0.1.0"
-MODEL_NAME = "claude-opus-4-7"
+MODEL_NAME = "llama-3.3-70b-instruct"
+MODEL_EFFORT = "local inference · mlxs routing"
 
 CAPTAIN_ART = (
-    "     ___\n"
-    "    /___\\\n"
-    "   |_____|\n"
-    "   (o   o)\n"
-    "    \\ ~ /\n"
-    "     \\_/"
+    "  ▄▄▄▄▄▄▄▄▄▄  \n"
+    " █▀▀▀▀▀▀▀▀▀▀█ \n"
+    " █  ██    ██ █\n"
+    " █  ▀▀    ▀▀ █\n"
+    " █▄▄▄▄▄▄▄▄▄▄█ \n"
+    "  █  █  █  █  "
 )
 
 CANNED_REPLY = (
@@ -80,13 +81,14 @@ class HeaderBar(Static):
 
     def render(self):
         from rich.table import Table
-        cwd = os.getcwd()
-        left = (
-            f"[#d97757]{CAPTAIN_ART}[/#d97757]"
+        home = os.path.expanduser("~")
+        left = f"[#d97757]{CAPTAIN_ART}[/#d97757]"
+        right_top = (
+            f"[b #e8e8e8]Hans Code[/b #e8e8e8] "
+            f"[#a0a0a0]v{VERSION}[/#a0a0a0]"
         )
-        right_top = f"[b #c0c0c0]mlx hans[/b #c0c0c0]  [#7a7a7d]v{VERSION}[/#7a7a7d]"
-        right_mid = f"[#d97757]✻ {MODEL_NAME}[/#d97757]"
-        right_bot = f"[#7a7a7d]{cwd}[/#7a7a7d]"
+        right_mid = f"[#d97757]{MODEL_EFFORT}[/#d97757]"
+        right_bot = f"[#d97757]{home}[/#d97757]"
         right = f"{right_top}\n{right_mid}\n{right_bot}"
         tbl = Table.grid(expand=True, padding=(0, 2))
         tbl.add_column(justify="left", no_wrap=True)
@@ -377,9 +379,13 @@ class HansApp(App):
         conv = self.query_one("#conversation", VerticalScroll)
         conv.mount(
             Static(
-                "[#7a7a7d]Welcome to [b]mlx hans[/b]. "
-                "Type a message to begin, [#d97757]/[/#d97757] for commands, "
-                "[#d97757]@[/#d97757] for files.[/#7a7a7d]",
+                "[#d97757]✻ Welcome to hans[/#d97757]\n"
+                "[#7a7a7d]\n"
+                "  [#d97757]/help[/#d97757] for shortcuts\n"
+                "  [#d97757]/[/#d97757] for the command palette\n"
+                "  [#d97757]@[/#d97757] to mention a file\n"
+                "  [#d97757]Ctrl+C[/#d97757] twice to exit\n"
+                "[/#7a7a7d]",
                 classes="dim",
             )
         )
