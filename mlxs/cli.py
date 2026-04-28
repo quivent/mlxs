@@ -16551,6 +16551,24 @@ def _cmd_jetsam(argv: list[str]) -> int:
     return _jetsam_main(argv)
 
 
+def _cmd_hans(argv: list[str]) -> int:
+    """`mlx hans` — Claude-Code-shaped TUI for mlxs (placeholder backend).
+
+    A prompt_toolkit application that visually matches Anthropic's
+    terminal interface: header bar + scrollable transcript + input
+    area + status footer, with slash palette, file mentions, tool
+    blocks, and a thinking spinner. The model wiring is canned —
+    every prompt comes back with a fixed acknowledgement after a
+    1-second spinner. The point is the visual.
+
+      mlx hans            launch the TUI
+      mlx hans --smoke    non-interactive design dump (six frames)
+      mlx hans --help     module docstring
+    """
+    from mlxs.hans import main as _hans_main
+    return _hans_main(argv)
+
+
 def _cmd_cells(argv: list[str]) -> int:
     """Show the cell mesh, or run a Cell with apoptosis-aware restart.
 
@@ -16692,6 +16710,8 @@ _COMMANDS = {
     "surface":        _cmd_surface,      # show everything mlxs knows is wrong right now
     "evolve":         _cmd_evolve,       # darwinian evolution of the codebase
     "jetsam":         _cmd_jetsam,       # cooperate with macOS jetsam (memory pressure)
+    "hans":           _cmd_hans,         # Claude-Code-shaped TUI (visual placeholder)
+    "Hans":           _cmd_hans,         # case-insensitive alias for the same
     # Aliases — short forms for muscle memory
     "fix":            _cmd_mend,         # alias: mend
     "issues":         _cmd_surface,      # alias: surface
@@ -16795,6 +16815,7 @@ _SUBCOMMAND_GROUPS = [
 _INTERFACE_CMDS = [
     ("wizard",   "Guided wizard: pick model, start server, enter chat (mlx wizard)"),
     ("chat",     "Interactive chat against a running server (mlx chat [alias] [--session NAME])"),
+    ("hans",     "Claude-Code-shaped TUI (prompt_toolkit; visual match, placeholder backend)"),
     ("sessions", "List saved conversation sessions (mlx sessions)"),
     ("query",    "One-shot query against a running server (mlx query <alias> <prompt>)"),
 ]
