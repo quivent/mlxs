@@ -16349,6 +16349,113 @@ def _cmd_body(argv: list[str]) -> int:
     return _body_main(argv)
 
 
+# Module-level cooperate state — lives for the life of the process. No
+# disk persistence; defaults rebuild on next run. The human can wipe via
+# `mlx cooperate reset`. Inhabits the CLI module deliberately so all
+# entry points share the same auto-tuner trajectory within a session.
+_COOPERATE_STATE = None  # type: ignore[var-annotated]
+
+
+def _cooperate_state():
+    """Lazy singleton — only initialise if cooperate is invoked."""
+    global _COOPERATE_STATE
+    if _COOPERATE_STATE is None:
+        from mlxs.cooperate import initial_state
+        _COOPERATE_STATE = initial_state()
+    return _COOPERATE_STATE
+
+
+def _cmd_cooperate(argv: list[str]) -> int:
+    """Monitor + reset surface for the Hofstadter/Ferrucci interpreter loop.
+
+    The auto-tuner moves on observed outcomes only. The human watches —
+    they don't set knobs.
+
+    Subcommands:
+      mlx cooperate status   show current params, recent observations,
+                              adjustment log, aggregate stats
+      mlx cooperate reset    wipe state; defaults rebuild from code
+    """
+    global _COOPERATE_STATE
+    from mlxs.cooperate import params as _p
+    from mlxs.cooperate.params import aggregate
+
+    sub = argv[0] if argv else "status"
+    if sub not in ("status", "reset"):
+        print(_red(f"unknown subcommand: {sub}"), file=sys.stderr)
+        print(_dim("usage: mlx cooperate {status|reset}"), file=sys.stderr)
+        return 2
+
+    if sub == "reset":
+        _COOPERATE_STATE = _p.initial_state()
+        print(_green("✓ cooperate state reset — defaults rebuilt"))
+        return 0
+
+    state = _cooperate_state()
+    p = state.params
+    b = state.bounds
+
+    print(_bold(_yellow("cooperate")) + _dim("  (Hofstadter/Ferrucci interpreter loop)"))
+    print()
+
+    # Current params (read-only — bounds shown so the human can see the cage).
+    print(_bold("Params") + _dim("  read-only; auto-tuner moves these"))
+    print(f"  threshold        {_cyan(f'{p.threshold:.3f}')}"
+          + _dim(f"   bounds [{b.threshold[0]:.2f}, {b.threshold[1]:.2f}]"))
+    print(f"  budget_per_turn  {_cyan(str(p.budget_per_turn))}"
+          + _dim(f"   bounds [{b.budget_per_turn[0]}, {b.budget_per_turn[1]}]"))
+    print(f"  scope            {_cyan(p.scope)}")
+    print(f"  examples         {_cyan(p.examples)}")
+    print(f"  endpoint         {_dim(p.endpoint)}")
+    print(f"  interpreter      {_dim(p.interpreter_model)}")
+    print()
+
+    # Aggregate stats first — the headline numbers.
+    agg = aggregate(state)
+    ok_pct = "%5.1f%%" % (agg["executed_ok_rate"] * 100)
+    dec_pct = "%5.1f%%" % (agg["decline_rate"] * 100)
+    mean_conf = "%.3f" % agg["mean_fired_confidence"]
+    print(_bold("Aggregate") + _dim(f"  n={agg['n']} observations"))
+    print(f"  executed_ok rate         {_green(ok_pct)}")
+    print(f"  decline rate             {_yellow(dec_pct)}")
+    print(f"  mean fired confidence    {_cyan(mean_conf)}")
+    print()
+
+    # Observations — last 10.
+    print(_bold("Recent observations") + _dim("  (newest last)"))
+    obs_list = list(state.history)[-10:]
+    if not obs_list:
+        print(_dim("  (none yet — `mlx chat` etc. would feed this loop)"))
+    else:
+        for o in obs_list:
+            mark = {
+                "executed_ok":  _green("●"),
+                "executed_err": _red("●"),
+                "declined":     _yellow("●"),
+                "ignored":      _dim("●"),
+                "no_action":    _dim("○"),
+            }.get(o.outcome, "?")
+            action = o.intent.action or "(no_action)"
+            print(f"  {mark} {o.ts:.0f}  {action:<14}  conf={o.intent.confidence:.2f}  "
+                  + _dim(o.outcome))
+    print()
+
+    # Adjustment log — every threshold move with reason.
+    print(_bold("Adjustments") + _dim("  (the auto-tuner's footprints)"))
+    if not state.adjustments:
+        print(_dim("  (none — threshold has not moved)"))
+    else:
+        for a in state.adjustments:
+            arrow = "↑" if a.after > a.before else "↓"
+            color = _yellow if a.after > a.before else _green
+            print(f"  {a.ts:.0f}  {a.field}  "
+                  f"{a.before:.3f} {color(arrow)} {a.after:.3f}  "
+                  + _dim(a.reason))
+    print()
+
+    return 0
+
+
 def _cmd_hoffy(argv: list[str]) -> int:
     """Talk to Doug. `loops` scans the body for self-reference; `umbrella`
     prints the five organizing struts; `mirror` checks doc/code drift; any
@@ -16515,6 +16622,7 @@ _COMMANDS = {
     "fleet":          _cmd_fleet,        # 1000-redundancy bringup lattice
     "discover":       _cmd_discover,     # scan for unknown frameworks/models
     "body":           _cmd_body,         # start/stop/status the self-healing mesh
+    "cooperate":      _cmd_cooperate,    # interpreter loop monitor (status/reset)
     "hoffy":          _cmd_hoffy,        # talk to Doug, scan loops, see the umbrella
     "surface":        _cmd_surface,      # show everything mlxs knows is wrong right now
     "evolve":         _cmd_evolve,       # darwinian evolution of the codebase
@@ -16591,6 +16699,7 @@ _SUBCOMMAND_GROUPS = [
     ]),
     ("Body model — self-healing mesh", [
         ("body",      "Animate the body — `body start` spawns mend + sentinel; `body status` / `stop` / `restart` / `logs`. Also `mlx start body`"),
+        ("cooperate", "Monitor the Hofstadter/Ferrucci interpreter loop — `cooperate status` shows params, observations, adjustments; `cooperate reset` wipes state"),
         ("cells",     "Show the cell mesh; `cells run <module>` runs a Cell with apoptosis-aware backoff-restart (alias: peers)"),
         ("mend",      "Llama-driven diagnoser cell — reads failure tails, dispatches `mlx train code` with auto-revert; --debate (alias: fix)"),
         ("preflight", "Probe safetensors/config BEFORE load — catches format mismatch, missing shards, wrong dtype (alias: pf)"),

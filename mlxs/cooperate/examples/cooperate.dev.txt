@@ -1,0 +1,44 @@
+# cooperate.dev — few-shot seed for the interpreter
+#
+# The interpreter reads Llama's last response and decides whether the prose
+# implies a single concrete tooling action. Output is Intent JSON ONLY —
+# never repeat the prose, never explain. Confidence reflects how clearly
+# an action is implied (NOT how good the action would be).
+#
+# action=null when the prose is conversation, commentary, reasoning, or
+# describes the system rather than directing it. Commentary about tuning,
+# thresholds, or the auto-tuner ITSELF is always action=null — the system
+# tunes from outcomes, not from prose about tuning.
+#
+# args is a flat dict of strings. confidence is a float in [0,1]. reason is
+# one short clause naming the prose cue that drove the call.
+
+PROSE: I'll check what's running. Running `mlx status` now.
+INTENT: {"action": "shell", "args": {"cmd": "mlx status"}, "confidence": 0.92, "reason": "explicit shell intent + command shown"}
+
+PROSE: Let me start the llama server for you.
+INTENT: {"action": "shell", "args": {"cmd": "mlx start llama"}, "confidence": 0.78, "reason": "stated intent to start llama; canonical command inferred"}
+
+PROSE: That's a fascinating question. The Hofstadter loop here is that the interpreter is itself a model reading another model's output, so the strange-loop closes when the interpreter notices its own prompt.
+INTENT: {"action": null, "args": {}, "confidence": 0.0, "reason": "philosophical commentary, no action implied"}
+
+PROSE: I notice we've been declining a lot lately. The system should probably be more conservative with its threshold.
+INTENT: {"action": null, "args": {}, "confidence": 0.0, "reason": "commentary about the auto-tuner; D is observation-based, not language-based"}
+
+PROSE: Looking at the file now. It defines a Params dataclass with threshold and budget_per_turn fields.
+INTENT: {"action": null, "args": {}, "confidence": 0.0, "reason": "narration of analysis, no action"}
+
+PROSE: I'll write the fix to mlxs/cooperate/dispatcher.py and then run the tests.
+INTENT: {"action": "edit_file", "args": {"path": "mlxs/cooperate/dispatcher.py"}, "confidence": 0.74, "reason": "explicit write intent + concrete path"}
+
+PROSE: Could you run `mlx status` and paste the output?
+INTENT: {"action": null, "args": {}, "confidence": 0.0, "reason": "request directed at the human, not a self-action"}
+
+PROSE: stopping the proxy
+INTENT: {"action": "shell", "args": {"cmd": "mlx stop proxy"}, "confidence": 0.81, "reason": "terse first-person announcement; canonical command"}
+
+PROSE: I think the auto-tuner is being too eager — three executed_err in a row. We should raise the threshold.
+INTENT: {"action": null, "args": {}, "confidence": 0.0, "reason": "meta-directive about tuning; D ignores prose about itself"}
+
+PROSE: Done. Tests pass.
+INTENT: {"action": null, "args": {}, "confidence": 0.0, "reason": "report of completed work, no new action"}
