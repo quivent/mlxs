@@ -1,0 +1,57 @@
+# ─── Python ────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.egg
+build/
+dist/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ─── Virtual environments ──────────────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+
+# ─── macOS ─────────────────────────────────────────────────────────
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# ─── IDE / editor scratch ──────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ─── Agent / collaboration scratch (local-only state) ──────────────
+.claude/
+.cursor/
+FOR_CLAUDE.md.local
+
+# ─── mlxs runtime / artifacts ──────────────────────────────────────
+# safetensors/ is a symlink farm pointing at ~/mlx-fork on the author's
+# box; remote clones would have dead symlinks and shouldn't ship them.
+safetensors/
+
+# Stale / parked code — kept on disk for reference, not for distribution.
+mlxs/stale/
+
+# Logs and caches under ~/.mlx never live in-repo; ignore the symlinks
+# in case anyone drops one.
+.mlx/
+*.log
+
+# Big model artifacts — never commit these. Pull them at install time.
+*.gguf
+*.safetensors
+!mlxs/safetensors/.gitkeep
+
+# ─── Backups ───────────────────────────────────────────────────────
+*.bak
+*.orig
