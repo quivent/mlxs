@@ -218,24 +218,60 @@ def _patched_load(path_or_hf_repo, *a, **kw):
         if _ctx_name:
             _ctx_text = _read_ctx(_ctx_name)
             if _ctx_text:
+                # Compose the full system message:
+                #   1. captain-kamnes.md   — principal / chain-of-command
+                #   2. supervisor.md       — supervision-system doctrine
+                #   3. ~/.supervision/orders.md  — LIVE standing orders
+                #   4. tooling-<label>.md  — fs primitives + cooperative grammar
+                # All four loaded automatically per "rigorous integration".
+                _principal_text = _read_ctx("captain-kamnes") or ""
+                _supervisor_text = _read_ctx("supervisor") or ""
+                _orders_text = ""
+                _orders_path = os.path.expanduser("~/.supervision/orders.md")
+                try:
+                    if os.path.isfile(_orders_path):
+                        with open(_orders_path, "r", encoding="utf-8", errors="replace") as _f:
+                            _orders_text = _f.read().strip()
+                except OSError:
+                    _orders_text = ""
+
+                _layers: list[tuple[str, str]] = []
+                if _principal_text:
+                    _layers.append(("captain-kamnes", _principal_text))
+                if _supervisor_text:
+                    _layers.append(("supervisor", _supervisor_text))
+                if _orders_text:
+                    _layers.append((
+                        "live-orders",
+                        "# Current Standing Orders\n\n"
+                        "Below is the live content of ~/.supervision/orders.md "
+                        "as of model spawn. Re-read with `read ~/.supervision/orders.md` "
+                        "if you suspect drift.\n\n"
+                        + _orders_text,
+                    ))
+                _layers.append((_ctx_name, _ctx_text))
+                _system_msg = "\n\n---\n\n".join(t.strip() for _, t in _layers)
+                _ctx_label = " + ".join(name for name, _ in _layers)
+
                 from mlx_lm import generate as _gen
                 _prompt = tok.apply_chat_template(
                     [
-                        {"role": "system", "content": _ctx_text},
+                        {"role": "system", "content": _system_msg},
                         {"role": "user", "content":
-                         "One short line: confirm the tooling context is loaded "
-                         "and name two of the five primitives."},
+                         "One short line: confirm chain-of-command, "
+                         "supervisor system, and tooling are all loaded. "
+                         "Name your principal and two of the five primitives."},
                     ],
                     tokenize=False, add_generation_prompt=True,
                     enable_thinking=False,
                 )
                 t0 = time.time()
-                _ack = _gen(model, tok, prompt=_prompt, max_tokens=80, verbose=False)
-                _ack_line = (str(_ack or "").strip().splitlines() or [""])[0][:140]
-                _log(f"tooling: {green(_ctx_name)} loaded in "
+                _ack = _gen(model, tok, prompt=_prompt, max_tokens=100, verbose=False)
+                _ack_line = (str(_ack or "").strip().splitlines() or [""])[0][:180]
+                _log(f"context: {green(_ctx_label)} loaded in "
                      f"{green(f'{time.time()-t0:.1f}s')} — model says: {dim(_ack_line)}")
     except Exception as e:
-        _warn(f"tooling-context ack skipped: {type(e).__name__}: {e}")
+        _warn(f"context ack skipped: {type(e).__name__}: {e}")
 
     return model, tok
 

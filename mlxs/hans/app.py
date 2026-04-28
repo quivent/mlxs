@@ -832,27 +832,66 @@ class HansApp(App):
         conv.scroll_end(animate=False)
 
     def _load_tooling_context(self) -> None:
-        """Load the matching tooling-<label>.md as the system prompt and seed
-        self.messages with it. Runs once after the backend label is known.
+        """Compose the full system prompt for the chat session:
+
+          1. captain-kamnes.md           — principal / chain-of-command
+          2. supervisor.md               — supervision-system doctrine
+          3. ~/.supervision/orders.md    — LIVE standing orders (if present)
+          4. tooling-<label>.md          — fs primitives + cooperative grammar
+
+        All four layers concatenated into a single system message at
+        self.messages[0]. Layers are skipped silently if missing so a fresh
+        clone without ~/.supervision still works.
         """
         if not self.backend_label:
             return
-        ctx_name = f"tooling-{self.backend_label}"
+        tooling_name = f"tooling-{self.backend_label}"
         try:
             from mlxs.context import read_context
-            text = read_context(ctx_name)
+            tooling = read_context(tooling_name)
+            principal = read_context("captain-kamnes") or ""
+            supervisor = read_context("supervisor") or ""
         except Exception:  # noqa: BLE001
-            text = None
-        if not text:
+            tooling = None
+            principal = ""
+            supervisor = ""
+        orders = ""
+        orders_path = os.path.expanduser("~/.supervision/orders.md")
+        try:
+            if os.path.isfile(orders_path):
+                with open(orders_path, "r", encoding="utf-8", errors="replace") as f:
+                    orders = f.read().strip()
+        except OSError:
+            orders = ""
+
+        if not tooling:
             self.context_name = None
             self.context_text = ""
             return
-        self.context_name = ctx_name
-        self.context_text = text
+
+        layers: list[tuple[str, str]] = []
+        if principal:
+            layers.append(("captain-kamnes", principal))
+        if supervisor:
+            layers.append(("supervisor", supervisor))
+        if orders:
+            layers.append((
+                "live-orders",
+                "# Current Standing Orders\n\n"
+                "Below is the live content of ~/.supervision/orders.md "
+                "as of session start. Re-read with `read ~/.supervision/orders.md` "
+                "if you suspect drift.\n\n" + orders,
+            ))
+        layers.append((tooling_name, tooling))
+
+        merged = "\n\n---\n\n".join(t.strip() for _, t in layers)
+        self.context_name = " + ".join(name for name, _ in layers)
+        self.context_text = merged
+
         # Seed the system message at index 0; preserve any user/assistant
         # turns the user already typed during cold-start.
         non_system = [m for m in self.messages if m.get("role") != "system"]
-        self.messages = [{"role": "system", "content": text}] + non_system
+        self.messages = [{"role": "system", "content": merged}] + non_system
 
     async def _init_backend(self) -> None:
         backend = find_backend()
