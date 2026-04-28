@@ -16565,8 +16565,8 @@ def _cmd_hans(argv: list[str]) -> int:
       mlx hans --smoke    non-interactive design dump (six frames)
       mlx hans --help     module docstring
     """
-    from mlxs.hans import main as _hans_main
-    return _hans_main(argv)
+    from mlxs.hans import run as _hans_run
+    return _hans_run(argv)
 
 
 def _cmd_cells(argv: list[str]) -> int:
