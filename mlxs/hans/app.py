@@ -86,14 +86,14 @@ def _parse_serve_args(cmdline: str) -> dict[str, str]:
     return out
 
 
-def _scan_processes() -> list[tuple[int, str, str]]:
-    """Return (port, label, model_id) tuples for every running mlxs/llama.cpp
-    server we can identify via `ps` cmdlines.
+def _scan_processes() -> list[tuple[int, str, str, int]]:
+    """Return (port, label, model_id, pid) tuples for every running
+    mlxs/llama.cpp server we can identify via `ps` cmdlines.
     """
-    found: list[tuple[int, str, str]] = []
+    found: list[tuple[int, str, str, int]] = []
     try:
         out = subprocess.run(
-            ["ps", "-eo", "command"],
+            ["ps", "-eo", "pid,command"],
             capture_output=True,
             text=True,
             timeout=2.0,
@@ -101,15 +101,24 @@ def _scan_processes() -> list[tuple[int, str, str]]:
     except (subprocess.SubprocessError, OSError):
         return found
     for line in out.stdout.splitlines():
-        is_mlxs = ("mlxs serve --fg" in line) or ("mlxs.serve" in line)
+        line = line.strip()
+        if not line:
+            continue
+        # First whitespace-separated token is the pid; the rest is the cmdline
+        pid_s, _, cmdline = line.partition(" ")
+        try:
+            pid = int(pid_s)
+        except ValueError:
+            continue
+        is_mlxs = ("mlxs serve --fg" in cmdline) or ("mlxs.serve" in cmdline)
         is_llamacpp = (
-            "llama-server" in line
-            or "llama_server" in line
-            or "/llama.cpp/" in line
+            "llama-server" in cmdline
+            or "llama_server" in cmdline
+            or "/llama.cpp/" in cmdline
         )
         if not (is_mlxs or is_llamacpp):
             continue
-        flags = _parse_serve_args(line)
+        flags = _parse_serve_args(cmdline)
         model = flags.get("model", "")
         port_s = flags.get("port", "")
         if not model:
@@ -125,7 +134,7 @@ def _scan_processes() -> list[tuple[int, str, str]]:
             continue
         if not _port_alive(port):
             continue
-        found.append((port, label, model))
+        found.append((port, label, model, pid))
     return found
 
 
@@ -165,18 +174,23 @@ def _scan_ports_via_http() -> Optional[tuple[int, str, str]]:
     return None
 
 
-def find_backend() -> Optional[tuple[int, str, str]]:
+def find_backend() -> Optional[tuple[int, str, str, Optional[int]]]:
     """Find a running qwen or llama-70B OpenAI-compat server.
 
     Order:
       1. `ps`-based scan (precise — catches mlxs and llama.cpp by name)
       2. `/v1/models` HTTP probe across known ports (universal fallback)
-    Returns (port, label, model_id) or None.
+    Returns (port, label, model_id, pid) — pid is None if discovered via HTTP
+    probe (we don't know the process); set by ps scan when we do.
     """
     procs = _scan_processes()
     if procs:
         return procs[0]
-    return _scan_ports_via_http()
+    http = _scan_ports_via_http()
+    if http:
+        port, label, model = http
+        return (port, label, model, None)
+    return None
 
 
 def probe_mtp_endpoint(port: int, timeout: float = 1.5) -> bool:
@@ -411,15 +425,18 @@ CANNED_REPLY = (
 )
 
 SLASH_COMMANDS = [
-    ("/help",    "Show available commands"),
-    ("/clear",   "Clear the conversation"),
-    ("/context", "Show the loaded system-prompt context"),
-    ("/exit",    "Exit mlx hans"),
-    ("/model",   "Switch model"),
-    ("/cost",    "Show token / cost summary"),
-    ("/compact", "Compact prior turns"),
-    ("/init",   "Initialize project context"),
-    ("/login",  "Sign in to Anthropic"),
+    ("/help",       "Show available commands"),
+    ("/clear",      "Clear the conversation (keeps system context)"),
+    ("/context",    "Show the loaded system-prompt context"),
+    ("/restart",    "Stop and relaunch the backend"),
+    ("/cache-save", "Save the live KV cache to a file"),
+    ("/cache-load", "Load a KV cache file into the live server"),
+    ("/cache-clear","Evict the KV cache without saving"),
+    ("/cache-status","Show KV cache stats"),
+    ("/exit",       "Exit mlx hans"),
+    ("/model",      "Switch model"),
+    ("/cost",       "Show token / cost summary"),
+    ("/compact",    "Compact prior turns"),
 ]
 
 THINKING_FRAMES = [
@@ -540,7 +557,12 @@ class StatusBar(Static):
         label = getattr(app, "backend_label", None)
         state = getattr(app, "backend_state", "detecting")
         ctx = getattr(app, "context_name", None)
-        if port and label:
+        # Lost state takes precedence over port/label being set — the server
+        # was alive at one point but isn't responding now.
+        if state == "lost":
+            tag = f"{label} :{port}" if (port and label) else "backend"
+            return f"[#d97757]●[/#d97757]  [{SEA}]{tag} LOST[/{SEA}]  [#d97757]/restart[/#d97757]"
+        if port and label and state == "ready":
             dot = "[#87b87f]●[/#87b87f]"
             ctx_tag = f"  [#7a7a7d]ctx:{ctx}[/#7a7a7d]" if ctx else "  [#d8a657]ctx:none[/#d8a657]"
             return f"{dot}  [{SEA}]{label} :{port}[/{SEA}]{ctx_tag}"
@@ -798,8 +820,10 @@ class HansApp(App):
         self.backend_port: Optional[int] = None
         self.backend_label: Optional[str] = None  # "qwen" or "llama"
         self.backend_model_id: str = ""
-        self.backend_state: str = "detecting"  # detecting | starting | ready | failed
+        self.backend_pid: Optional[int] = None  # for /restart
+        self.backend_state: str = "detecting"  # detecting | starting | ready | lost | failed
         self.backend_supports_mtp: bool = False  # mlxs has /v1/mtp/...; llama.cpp doesn't
+        self._missed_health_polls: int = 0  # consecutive misses → flip to "lost"
         self.context_name: Optional[str] = None  # e.g. "tooling-qwen"
         self.context_text: str = ""              # full system-prompt content
         # Multi-turn message history sent to the API. Reset whenever the
@@ -843,6 +867,9 @@ class HansApp(App):
         self.query_one("#prompt-input", Input).focus()
         # Kick off backend detection / launch off the event loop
         self.run_worker(self._init_backend(), exclusive=True)
+        # Liveness poll — every 6 s probe the backend. Two consecutive
+        # misses flip backend_state to "lost"; recovery flips it back.
+        self.set_interval(6.0, self._poll_health)
 
     # ---- backend lifecycle ------------------------------------------------
 
@@ -923,8 +950,9 @@ class HansApp(App):
     async def _init_backend(self) -> None:
         backend = find_backend()
         if backend:
-            self.backend_port, self.backend_label, self.backend_model_id = backend
+            self.backend_port, self.backend_label, self.backend_model_id, self.backend_pid = backend
             self.backend_state = "ready"
+            self._missed_health_polls = 0
             # Probe whether the server exposes /v1/mtp/chat/completions
             # (mlxs only). On llama.cpp this returns False and we use the
             # standard endpoint for everyone — keeps Hans portable.
@@ -937,9 +965,10 @@ class HansApp(App):
                 if self.context_name else " · context: none"
             )
             mtp_tag = " · MTP" if self.backend_supports_mtp else " · stock"
+            pid_tag = f" pid={self.backend_pid}" if self.backend_pid else ""
             self._post_status(
-                f"Connected to {self.backend_label} on port {self.backend_port} "
-                f"({self.backend_model_id}){mtp_tag}{ctx_tag}",
+                f"Connected to {self.backend_label} on port {self.backend_port}"
+                f"{pid_tag} ({self.backend_model_id}){mtp_tag}{ctx_tag}",
                 tone="ok",
             )
             self._refresh_status_bar()
@@ -1005,8 +1034,9 @@ class HansApp(App):
             await asyncio.sleep(1)
             backend = find_backend()
             if backend:
-                self.backend_port, self.backend_label, self.backend_model_id = backend
+                self.backend_port, self.backend_label, self.backend_model_id, self.backend_pid = backend
                 self.backend_state = "ready"
+                self._missed_health_polls = 0
                 self.backend_supports_mtp = await asyncio.to_thread(
                     probe_mtp_endpoint, self.backend_port
                 )
@@ -1247,6 +1277,13 @@ class HansApp(App):
             conv.mount(AssistantTurn(help_body))
             conv.scroll_end(animate=False)
             return
+        if cmd == "/restart":
+            self.run_worker(self._cmd_restart(), exclusive=False)
+            return
+        if cmd in ("/cache-save", "/cache-load", "/cache-clear", "/cache-status"):
+            arg_path = text.split(maxsplit=1)[1].strip() if " " in text else ""
+            self.run_worker(self._cmd_cache(cmd, arg_path), exclusive=False)
+            return
         if cmd == "/context":
             if not self.context_name:
                 body = (
@@ -1294,6 +1331,155 @@ class HansApp(App):
         status = self.query_one("#status", StatusBar)
         status.tokens = status.tokens + random.randint(80, 240)
         conv.scroll_end(animate=False)
+
+    async def _poll_health(self) -> None:
+        """Liveness check fired by `set_interval`. If the backend port stops
+        responding for 2 consecutive polls, flip state to "lost" and refresh
+        the status bar so the user sees red. On recovery, flip back to "ready".
+        """
+        if self.backend_port is None:
+            return
+        alive = await asyncio.to_thread(_port_alive, self.backend_port, 0.6)
+        if alive:
+            if self.backend_state == "lost":
+                # Recovered — re-probe MTP support in case the new server
+                # differs (e.g. user restarted with a different binary).
+                self.backend_supports_mtp = await asyncio.to_thread(
+                    probe_mtp_endpoint, self.backend_port
+                )
+                self.backend_state = "ready"
+                self._post_status(
+                    f"backend recovered on port {self.backend_port}",
+                    tone="ok",
+                )
+                self._refresh_status_bar()
+            self._missed_health_polls = 0
+            return
+        self._missed_health_polls += 1
+        if self._missed_health_polls >= 2 and self.backend_state != "lost":
+            self.backend_state = "lost"
+            self._post_status(
+                f"backend on port {self.backend_port} stopped responding "
+                f"— type /restart to relaunch.",
+                tone="err",
+            )
+            self._refresh_status_bar()
+
+    async def _cmd_restart(self) -> None:
+        """Stop the current backend (if we know its PID) and re-run init."""
+        old_pid = self.backend_pid
+        old_port = self.backend_port
+        self._post_status("restarting backend…", tone="info")
+        # Try graceful shutdown first; SIGTERM is enough for both mlxs
+        # (which has shutdown hooks) and llama.cpp.
+        if old_pid:
+            try:
+                os.kill(old_pid, 15)  # SIGTERM
+                self._post_status(f"sent SIGTERM to pid {old_pid}", tone="info")
+            except (ProcessLookupError, PermissionError) as e:
+                self._post_status(f"could not signal pid {old_pid}: {e}", tone="warn")
+        # Reset state so _init_backend's relaunch path triggers
+        self.backend_port = None
+        self.backend_label = None
+        self.backend_model_id = ""
+        self.backend_pid = None
+        self.backend_state = "detecting"
+        self._missed_health_polls = 0
+        self._refresh_status_bar()
+        # Give the OS ~2 s to release the port, then re-detect/relaunch.
+        await asyncio.sleep(2.0)
+        await self._init_backend()
+
+    async def _cmd_cache(self, cmd: str, arg: str) -> None:
+        """Implement /cache-save, /cache-load, /cache-clear, /cache-status."""
+        if self.backend_port is None or self.backend_state != "ready":
+            self._post_status(
+                f"{cmd} unavailable — backend not ready",
+                tone="warn",
+            )
+            return
+        host = "127.0.0.1"
+        port = self.backend_port
+
+        # Default path: ~/.mlx/cells/hans-<utc-iso>.safetensors
+        def _default_path() -> str:
+            from datetime import datetime, timezone
+            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            d = Path.home() / ".mlx" / "cells"
+            d.mkdir(parents=True, exist_ok=True)
+            return str(d / f"hans-{ts}.safetensors")
+
+        async def _post(path: str, body: dict, timeout: int = 120) -> dict:
+            data = json.dumps(body).encode()
+            req = urllib.request.Request(
+                f"http://{host}:{port}{path}",
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            def _do() -> dict:
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout) as r:
+                        return json.loads(r.read().decode("utf-8", errors="replace"))
+                except urllib.error.HTTPError as e:
+                    return {"error": f"HTTP {e.code}", "detail": e.reason}
+                except (urllib.error.URLError, OSError, ValueError) as e:
+                    return {"error": f"{type(e).__name__}: {e}"}
+            return await asyncio.to_thread(_do)
+
+        if cmd == "/cache-save":
+            path = os.path.expanduser(arg) if arg else _default_path()
+            self._post_status(f"saving KV cache → {path}", tone="info")
+            res = await _post("/v1/cache/save", {"path": path})
+            if res.get("saved"):
+                tok = res.get("tokens", "?")
+                self._post_status(f"saved {tok} tokens to {path}", tone="ok")
+            else:
+                self._post_status(f"save failed: {res.get('error', res)}", tone="err")
+            return
+
+        if cmd == "/cache-load":
+            if not arg:
+                self._post_status("/cache-load needs a path argument", tone="warn")
+                return
+            path = os.path.expanduser(arg)
+            self._post_status(f"loading KV cache ← {path}", tone="info")
+            res = await _post("/v1/cache/load", {"path": path})
+            if res.get("loaded") or res.get("ok"):
+                tok = res.get("tokens", "?")
+                self._post_status(f"loaded {tok} tokens from {path}", tone="ok")
+            else:
+                self._post_status(f"load failed: {res.get('error', res)}", tone="err")
+            return
+
+        if cmd == "/cache-clear":
+            res = await _post("/v1/cache/evict", {})
+            if "error" in res:
+                self._post_status(f"clear failed: {res['error']}", tone="err")
+            else:
+                self._post_status(f"KV cache evicted: {res}", tone="ok")
+            return
+
+        if cmd == "/cache-status":
+            req = urllib.request.Request(
+                f"http://{host}:{port}/v1/cache/status", method="GET",
+            )
+            def _do() -> dict:
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return json.loads(r.read().decode("utf-8", errors="replace"))
+                except urllib.error.HTTPError as e:
+                    return {"error": f"HTTP {e.code}"}
+                except (urllib.error.URLError, OSError, ValueError) as e:
+                    return {"error": f"{type(e).__name__}: {e}"}
+            res = await asyncio.to_thread(_do)
+            if "error" in res:
+                self._post_status(f"status failed: {res['error']}", tone="warn")
+            else:
+                conv = self.query_one("#conversation", VerticalScroll)
+                conv.mount(AssistantTurn(json.dumps(res, indent=2)[:1200]))
+                conv.scroll_end(animate=False)
+            return
 
     async def _run_tool_loop(self, last_assistant_text: str, depth: int = 0) -> None:
         """Execute backticked tool calls in `last_assistant_text` and continue
