@@ -97,6 +97,14 @@ _PRESETS: list[ModelPreset] = [
         good_as_draft=True,
         tags=("llama", "3b", "llamacpp", "draft"),
     ),
+    ModelPreset(
+        alias="qwen-9b",
+        repo="",
+        description="Qwen3.5-9B Q4_K_M via llama.cpp (target for the 9B-cap machine; uses MTP fork if MLXS_LLAMA_SERVER_BIN points to ~/llama-mtp/build/bin/llama-server)",
+        path="~/models/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf",
+        backend="llamacpp",
+        tags=("qwen", "9b", "llamacpp"),
+    ),
 ]
 
 

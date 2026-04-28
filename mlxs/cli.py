@@ -136,12 +136,29 @@ def _build_serve_cmd(
 ) -> list[str]:
     """Build the subprocess argv for launching a serve backend."""
     if backend == "llamacpp":
+        # Binary resolution order:
+        #   1. $MLXS_LLAMA_SERVER_BIN (explicit override)
+        #   2. ~/llama-mtp/build/bin/llama-server (MTP fork — gives ~1.5x on Qwen)
+        #   3. "llama-server" on PATH (stock llama.cpp)
+        bin_override = os.environ.get("MLXS_LLAMA_SERVER_BIN", "").strip()
+        mtp_bin = os.path.expanduser("~/llama-mtp/build/bin/llama-server")
+        if bin_override and os.path.isfile(os.path.expanduser(bin_override)):
+            llama_bin = os.path.expanduser(bin_override)
+        elif os.path.isfile(mtp_bin):
+            llama_bin = mtp_bin
+        else:
+            llama_bin = "llama-server"
+        # Default context window: 32768 (matches Hans's ContextBar reference
+        # and keeps a 9B's KV cache to ~2 GB). Caller can still override via
+        # extra_argv (`-c <N>` will override since llama.cpp takes the last
+        # value for repeated flags).
         cmd = [
-            "llama-server",
+            llama_bin,
             "-m", model,
             "--port", str(port),
             "--host", host,
-            "-c", "131072",   # context window
+            "-c", "32768",
+            "--jinja",
         ]
         if log_level == "WARNING":
             cmd += ["--log-disable"]
