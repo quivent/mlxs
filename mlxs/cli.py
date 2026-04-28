@@ -1652,6 +1652,12 @@ def _cmd_bench(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_ab(argv: list[str]) -> int:
+    """mlx ab — A/B two inference backends on identical prompts."""
+    from mlxs.bench.ab import main as ab_main
+    return ab_main(argv)
+
+
 def _cmd_bench_profile(argv: list[str]) -> int:
     """mlx benchmark profile [name] — benchmark a profile against its running server."""
     ap = argparse.ArgumentParser(prog="mlx benchmark profile",
@@ -16439,6 +16445,7 @@ _COMMANDS = {
     "chat": _cmd_chat,
     "query": _cmd_query,
     "benchmark": _cmd_bench,
+    "ab":        _cmd_ab,          # A/B two backends on identical prompts
     "extract": _cmd_extract,
     "status": _cmd_ps,
     "servers": _cmd_servers,  # one line per server, launch details, no banner
