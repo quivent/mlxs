@@ -16922,5 +16922,17 @@ def main(argv: list[str] | None = None) -> int:
     return _COMMANDS[sub](argv[1:])
 
 
+def hans_main(argv: list[str] | None = None) -> int:
+    """`hans` console — alias shell that wraps `mlxs`.
+
+    `hans code [...]` → `mlx hans [...]`   (launches the TUI)
+    `hans <anything>` → `mlx <anything>`   (forwards everything else)
+    """
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "code":
+        return main(["hans"] + argv[1:])
+    return main(argv)
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

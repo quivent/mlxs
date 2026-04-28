@@ -21,6 +21,7 @@ server = ["fastapi", "uvicorn", "pydantic"]
 [project.scripts]
 mlx = "mlxs.cli:main"
 mlxs = "mlxs.cli:main"
+hans = "mlxs.cli:hans_main"
 
 [tool.setuptools.packages.find]
 where = ["."]
