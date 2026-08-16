@@ -176,6 +176,45 @@ def split_tool_calls(text: str) -> tuple[str, list[dict]]:
     return "".join(content_parts).strip(), calls
 
 
+def extract_json_object(text: str) -> str | None:
+    """Return the first balanced top-level JSON object in `text`, or None.
+
+    The generation may still carry a fence or a stray sentence around the
+    object. Consumers that decode with strict settings need the object alone,
+    so scan for balanced braces while respecting strings and escapes.
+    """
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                candidate = text[start : i + 1]
+                try:
+                    json.loads(candidate)
+                except json.JSONDecodeError:
+                    return None
+                return candidate
+    return None
+
+
 def normalize_tool_arguments(messages: list[dict]) -> list[dict]:
     """Deserialize assistant tool_call arguments before templating.
 
@@ -260,6 +299,7 @@ class Runtime:
         max_tokens: int,
         enable_thinking: bool = False,
         tools: list | None = None,
+        json_mode: bool = False,
     ):
         template_kwargs = {"tools": tools} if tools else {}
         prompt = self.tokenizer.apply_chat_template(
@@ -269,6 +309,12 @@ class Runtime:
             enable_thinking=enable_thinking,
             **template_kwargs,
         )
+        if json_mode:
+            # response_format=json_object with no constrained decoder: prefill
+            # the model's own turn with the opening brace so continuing the
+            # object is the only coherent path. Asking in the prompt alone is
+            # what produced prose here, and a strict consumer then rejects it.
+            prompt = prompt + "{"
         input_ids = mx.array([self.tokenizer.encode(prompt)])
         with self.lock:
             tokens, stats = speculative_generate_greedy(
@@ -281,6 +327,8 @@ class Runtime:
             )
         visible = tokens[:-1] if tokens and tokens[-1] in self.eos_token_ids else tokens
         text = self.tokenizer.decode(visible)
+        if json_mode:
+            text = "{" + text
         acceptance = (
             stats["accepted"] / stats["drafted"] if stats["drafted"] else 0.0
         )
@@ -387,16 +435,30 @@ def make_handler(runtime: Runtime):
                 tools = body.get("tools") or None
                 if body.get("tool_choice") == "none":
                     tools = None
+                response_format = body.get("response_format") or {}
+                json_mode = (
+                    isinstance(response_format, dict)
+                    and response_format.get("type") == "json_object"
+                )
+                if json_mode:
+                    # A thought channel in front of the object defeats the
+                    # prefill, and no JSON consumer wants the scratchpad.
+                    enable_thinking = False
                 started = time.perf_counter()
                 text, tokens, prompt_tokens, stats, acceptance = runtime.generate(
                     messages,
                     max_tokens,
                     enable_thinking=enable_thinking,
                     tools=tools,
+                    json_mode=json_mode,
                 )
                 elapsed = time.perf_counter() - started
                 text, reasoning = split_thinking(text)
                 text, tool_calls = split_tool_calls(text)
+                if json_mode:
+                    extracted = extract_json_object(text)
+                    if extracted is not None:
+                        text = extracted
             except Exception as exc:
                 return self._json(
                     400,
