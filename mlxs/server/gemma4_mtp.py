@@ -73,6 +73,138 @@ def split_thinking(text: str) -> tuple[str, str | None]:
     return content, reasoning
 
 
+# Gemma 4 renders a requested call as <|tool_call>call:name{k:v,...}<tool_call|>
+# and then emits <|tool_response> (token 50, an eos id), so generation stops on
+# its own at the point the caller is expected to run the tool. Argument values
+# use the template's own syntax, not JSON: strings are wrapped in <|"|>, keys
+# are bare, and numbers/booleans/null are literal.
+TOOL_CALL_OPEN = "<|tool_call>"
+TOOL_CALL_CLOSE = "<tool_call|>"
+TOOL_STRING_QUOTE = '<|"|>'
+
+
+def _parse_tool_value(text: str, i: int) -> tuple[object, int]:
+    """Parse one template-syntax argument value; return (value, next index)."""
+    if text.startswith(TOOL_STRING_QUOTE, i):
+        start = i + len(TOOL_STRING_QUOTE)
+        end = text.find(TOOL_STRING_QUOTE, start)
+        if end == -1:
+            return text[start:], len(text)
+        return text[start:end], end + len(TOOL_STRING_QUOTE)
+    if text.startswith("{", i):
+        return _parse_tool_object(text, i)
+    if text.startswith("[", i):
+        items: list[object] = []
+        i += 1
+        while i < len(text) and not text.startswith("]", i):
+            value, i = _parse_tool_value(text, i)
+            items.append(value)
+            if text.startswith(",", i):
+                i += 1
+        return items, i + 1
+    for literal, value in (("true", True), ("false", False), ("null", None)):
+        if text.startswith(literal, i):
+            return value, i + len(literal)
+    end = i
+    while end < len(text) and text[end] not in ",}]":
+        end += 1
+    raw = text[i:end].strip()
+    for cast in (int, float):
+        try:
+            return cast(raw), end
+        except ValueError:
+            continue
+    return raw, end
+
+
+def _parse_tool_object(text: str, i: int) -> tuple[dict, int]:
+    """Parse a {bare_key:value,...} block; return (mapping, next index)."""
+    out: dict[str, object] = {}
+    i += 1  # past '{'
+    while i < len(text) and not text.startswith("}", i):
+        key_end = text.find(":", i)
+        if key_end == -1:
+            break
+        key = text[i:key_end].strip()
+        if key.startswith(TOOL_STRING_QUOTE):
+            key, _ = _parse_tool_value(text, i)
+            key_end = text.find(":", text.find(TOOL_STRING_QUOTE, i + len(TOOL_STRING_QUOTE)))
+        value, i = _parse_tool_value(text, key_end + 1)
+        out[str(key)] = value
+        if text.startswith(",", i):
+            i += 1
+    return out, i + 1
+
+
+def split_tool_calls(text: str) -> tuple[str, list[dict]]:
+    """Return (content, tool_calls) with every call block removed from content.
+
+    Emitted in OpenAI shape: arguments is a JSON *string*, because that is what
+    every OpenAI client parses. The inbound direction is the opposite — see
+    normalize_tool_arguments.
+    """
+    if TOOL_CALL_OPEN not in text:
+        return text, []
+    content_parts: list[str] = []
+    calls: list[dict] = []
+    rest = text
+    while TOOL_CALL_OPEN in rest:
+        before, _, after = rest.partition(TOOL_CALL_OPEN)
+        content_parts.append(before)
+        block, closed, rest = after.partition(TOOL_CALL_CLOSE)
+        if not closed:
+            rest = ""
+        block = block.strip()
+        if not block.startswith("call:"):
+            continue
+        name_end = block.find("{")
+        if name_end == -1:
+            name, arguments = block[len("call:"):].strip(), {}
+        else:
+            name = block[len("call:"):name_end].strip()
+            arguments, _ = _parse_tool_object(block, name_end)
+        if not name:
+            continue
+        calls.append(
+            {
+                "id": f"call_{uuid.uuid4().hex[:16]}",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }
+        )
+    content_parts.append(rest)
+    return "".join(content_parts).strip(), calls
+
+
+def normalize_tool_arguments(messages: list[dict]) -> list[dict]:
+    """Deserialize assistant tool_call arguments before templating.
+
+    OpenAI clients send function.arguments as a JSON string; the Gemma 4 chat
+    template raises outright on a string and demands a mapping. Without this,
+    every second turn of a tool loop is a 400.
+    """
+    normalized: list[dict] = []
+    for message in messages:
+        calls = message.get("tool_calls") if isinstance(message, dict) else None
+        if not calls:
+            normalized.append(message)
+            continue
+        copy = dict(message)
+        fixed = []
+        for call in calls:
+            function = dict(call.get("function") or {})
+            arguments = function.get("arguments")
+            if isinstance(arguments, str):
+                try:
+                    function["arguments"] = json.loads(arguments) if arguments.strip() else {}
+                except json.JSONDecodeError:
+                    function["arguments"] = {}
+            fixed.append({**call, "function": function})
+        copy["tool_calls"] = fixed
+        normalized.append(copy)
+    return normalized
+
+
 class Runtime:
     def __init__(
         self,
@@ -122,12 +254,20 @@ class Runtime:
             flush=True,
         )
 
-    def generate(self, messages, max_tokens: int, enable_thinking: bool = False):
+    def generate(
+        self,
+        messages,
+        max_tokens: int,
+        enable_thinking: bool = False,
+        tools: list | None = None,
+    ):
+        template_kwargs = {"tools": tools} if tools else {}
         prompt = self.tokenizer.apply_chat_template(
-            messages,
+            normalize_tool_arguments(messages),
             tokenize=False,
             add_generation_prompt=True,
             enable_thinking=enable_thinking,
+            **template_kwargs,
         )
         input_ids = mx.array([self.tokenizer.encode(prompt)])
         with self.lock:
@@ -244,12 +384,19 @@ def make_handler(runtime: Runtime):
                         body.get("enable_thinking", runtime.default_thinking),
                     )
                 )
+                tools = body.get("tools") or None
+                if body.get("tool_choice") == "none":
+                    tools = None
                 started = time.perf_counter()
                 text, tokens, prompt_tokens, stats, acceptance = runtime.generate(
-                    messages, max_tokens, enable_thinking=enable_thinking
+                    messages,
+                    max_tokens,
+                    enable_thinking=enable_thinking,
+                    tools=tools,
                 )
                 elapsed = time.perf_counter() - started
                 text, reasoning = split_thinking(text)
+                text, tool_calls = split_tool_calls(text)
             except Exception as exc:
                 return self._json(
                     400,
@@ -265,6 +412,11 @@ def make_handler(runtime: Runtime):
             message = {"role": "assistant", "content": text}
             if reasoning:
                 message["reasoning_content"] = reasoning
+            if tool_calls:
+                # A client dispatching tool_calls keys off finish_reason, not
+                # off the presence of the array, so the two must agree.
+                message["tool_calls"] = tool_calls
+                finish_reason = "tool_calls"
             response = {
                 "id": completion_id,
                 "object": "chat.completion",
@@ -300,6 +452,11 @@ def make_handler(runtime: Runtime):
             # is complete before this response, but the wire format remains
             # compatible and the resident model is unchanged.
             if body.get("stream", False):
+                delta = {"role": "assistant", "content": text}
+                if tool_calls:
+                    delta["tool_calls"] = [
+                        {**call, "index": i} for i, call in enumerate(tool_calls)
+                    ]
                 chunk = {
                     "id": completion_id,
                     "object": "chat.completion.chunk",
@@ -308,7 +465,7 @@ def make_handler(runtime: Runtime):
                     "choices": [
                         {
                             "index": 0,
-                            "delta": {"role": "assistant", "content": text},
+                            "delta": delta,
                             "finish_reason": finish_reason,
                         }
                     ],
