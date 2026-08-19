@@ -15,8 +15,14 @@ import mlx.core as mx
 from mlx_lm import load
 
 from mlxs.speculative.gemma4_assistant import (
+    GenerationAborted,
     load_assistant,
     speculative_generate_greedy,
+)
+from mlxs.speculative.prefix_cache import (
+    PrefixState,
+    make_prefix_cache,
+    snapshot_enabled,
 )
 
 
@@ -244,6 +250,101 @@ def normalize_tool_arguments(messages: list[dict]) -> list[dict]:
     return normalized
 
 
+class DeltaRouter:
+    """Route streamed text into content / reasoning / tool-call deltas.
+
+    The non-streaming path splits the finished text with ``split_thinking`` and
+    ``split_tool_calls``; this is the same grammar applied incrementally.
+    Text is held back while it could still be the beginning of a tag
+    (``<|channel>`` alone is not ``<|channel>thought``), so a client never sees
+    half a marker, and a tool-call block is emitted whole once it closes —
+    the only unit a dispatching client can act on. Content is ``lstrip("\n")``-ed
+    once at its start, exactly like ``split_thinking`` does for the buffered
+    reply, so the two paths agree byte for byte on the visible answer.
+    """
+
+    TAGS = {
+        "content": (THOUGHT_OPEN, TOOL_CALL_OPEN),
+        "thought": (THOUGHT_CLOSE,),
+        "tool": (TOOL_CALL_CLOSE,),
+    }
+
+    def __init__(self):
+        self.state = "content"
+        self.buffer = ""
+        self.tool_buffer = ""
+        self.content_started = False
+        self.reasoning_started = False
+
+    def _emit(self, events, text: str) -> None:
+        if not text:
+            return
+        if self.state == "content":
+            if not self.content_started:
+                text = text.lstrip("\n")
+                if not text:
+                    return
+                self.content_started = True
+            events.append(("content", text))
+        elif self.state == "thought":
+            if not self.reasoning_started:
+                text = text.lstrip("\n")
+                if not text:
+                    return
+                self.reasoning_started = True
+            events.append(("reasoning", text))
+        else:
+            self.tool_buffer += text
+
+    def _close_tool(self, events) -> None:
+        _, calls = split_tool_calls(TOOL_CALL_OPEN + self.tool_buffer + TOOL_CALL_CLOSE)
+        for call in calls:
+            events.append(("tool_call", call))
+        self.tool_buffer = ""
+
+    def feed(self, text: str) -> list:
+        events: list = []
+        self.buffer += text
+        while True:
+            tags = self.TAGS[self.state]
+            found = None
+            for tag in tags:
+                idx = self.buffer.find(tag)
+                if idx != -1 and (found is None or idx < found[0]):
+                    found = (idx, tag)
+            if found is None:
+                hold = 0
+                for tag in tags:
+                    for n in range(min(len(tag) - 1, len(self.buffer)), 0, -1):
+                        if tag.startswith(self.buffer[-n:]):
+                            hold = max(hold, n)
+                            break
+                cut = len(self.buffer) - hold
+                self._emit(events, self.buffer[:cut])
+                self.buffer = self.buffer[cut:]
+                return events
+            idx, tag = found
+            self._emit(events, self.buffer[:idx])
+            self.buffer = self.buffer[idx + len(tag):]
+            if self.state == "content":
+                self.state = "thought" if tag == THOUGHT_OPEN else "tool"
+                self.reasoning_started = False
+            elif self.state == "thought":
+                self.state = "content"
+            else:
+                self._close_tool(events)
+                self.state = "content"
+
+    def finish(self) -> list:
+        events: list = []
+        self._emit(events, self.buffer)
+        self.buffer = ""
+        if self.state == "tool":
+            self._close_tool(events)
+        self.state = "content"
+        return events
+
+
 class Runtime:
     def __init__(
         self,
@@ -274,8 +375,15 @@ class Runtime:
             eos = json.load(config_file).get("eos_token_id", [])
         self.eos_token_ids = [eos] if isinstance(eos, int) else eos
 
-        self.kv_cache = None
-        self.cached_tokens = []
+        # Live KV prefix + divergence snapshot (see prefix_cache.py). Prefill
+        # runs in chunks of `prefill_chunk` tokens: bounds the transient
+        # sliding buffers (window + chunk per layer) on the 16 GB box and is
+        # the cadence of the streaming heartbeat.
+        self.prefix = PrefixState(
+            make_cache=lambda: make_prefix_cache(self.model),
+            snapshots=snapshot_enabled(),
+        )
+        self.prefill_chunk = max(64, int(os.environ.get("MLXS_PREFILL_CHUNK", "1024") or 1024))
 
         # Warm the assistant loop and the target verification block shape.
         prompt = self.tokenizer.apply_chat_template(
@@ -285,21 +393,26 @@ class Runtime:
             enable_thinking=False,
         )
         input_ids = mx.array([self.tokenizer.encode(prompt)])
-        tokens, stats, self.kv_cache, self.cached_tokens = speculative_generate_greedy(
+        speculative_generate_greedy(
             self.model,
             self.assistant,
             input_ids,
             max_tokens=16,
             num_draft_tokens=self.draft_tokens,
             eos_token_ids=self.eos_token_ids,
-            cache=self.kv_cache,
-            cached_prompt=self.cached_tokens,
+            prefix=self.prefix,
+            prefill_chunk=self.prefill_chunk,
         )
         print(
             f"Ready: {mx.get_active_memory() / 1024**3:.2f} GiB active, "
-            f"draft horizon {self.draft_tokens}, persistent KV prefix caching enabled",
+            f"draft horizon {self.draft_tokens}, exact KV prefix reuse "
+            f"(snapshots {'on' if self.prefix.snapshots else 'off'}), streaming on",
             flush=True,
         )
+
+    @property
+    def cached_tokens(self) -> list:
+        return self.prefix.tokens
 
     def generate(
         self,
@@ -308,6 +421,8 @@ class Runtime:
         enable_thinking: bool = False,
         tools: list | None = None,
         json_mode: bool = False,
+        on_token=None,
+        on_progress=None,
     ):
         template_kwargs = {"tools": tools} if tools else {}
         prompt = self.tokenizer.apply_chat_template(
@@ -325,15 +440,17 @@ class Runtime:
             prompt = prompt + "{"
         input_ids = mx.array([self.tokenizer.encode(prompt)])
         with self.lock:
-            tokens, stats, self.kv_cache, self.cached_tokens = speculative_generate_greedy(
+            tokens, stats, _, _ = speculative_generate_greedy(
                 self.model,
                 self.assistant,
                 input_ids,
                 max_tokens=max_tokens,
                 num_draft_tokens=self.draft_tokens,
                 eos_token_ids=self.eos_token_ids,
-                cache=self.kv_cache,
-                cached_prompt=self.cached_tokens,
+                prefix=self.prefix,
+                on_token=on_token,
+                on_progress=on_progress,
+                prefill_chunk=self.prefill_chunk,
             )
         visible = tokens[:-1] if tokens and tokens[-1] in self.eos_token_ids else tokens
         text = self.tokenizer.decode(visible)
@@ -343,6 +460,82 @@ class Runtime:
             stats["accepted"] / stats["drafted"] if stats["drafted"] else 0.0
         )
         return text, tokens, input_ids.shape[1], stats, acceptance
+
+
+def parse_chat_request(body: dict, default_thinking: bool) -> dict:
+    """Normalize one /v1/chat/completions body into the fields the runtime needs."""
+    messages = body["messages"]
+    max_tokens = int(body.get("max_completion_tokens", body.get("max_tokens", 512)))
+    max_tokens = max(1, min(max_tokens, 4096))
+    template_kwargs = body.get("chat_template_kwargs") or {}
+    enable_thinking = bool(
+        template_kwargs.get("enable_thinking", body.get("enable_thinking", default_thinking))
+    )
+    tools = body.get("tools") or None
+    if body.get("tool_choice") == "none":
+        tools = None
+    response_format = body.get("response_format") or {}
+    json_mode = isinstance(response_format, dict) and response_format.get("type") == "json_object"
+    if json_mode:
+        # A thought channel in front of the object defeats the prefill, and no
+        # JSON consumer wants the scratchpad.
+        enable_thinking = False
+    stream_options = body.get("stream_options") or {}
+    return {
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "enable_thinking": enable_thinking,
+        "tools": tools,
+        "json_mode": json_mode,
+        "stream": bool(body.get("stream", False)),
+        "include_usage": bool(
+            isinstance(stream_options, dict) and stream_options.get("include_usage")
+        ),
+    }
+
+
+def finish_reason_for(tokens: list, eos_token_ids, tool_calls: list) -> str:
+    if tool_calls:
+        return "tool_calls"
+    return "stop" if tokens and tokens[-1] in eos_token_ids else "length"
+
+
+def usage_block(prompt_tokens: int, completion_tokens: int, stats: dict) -> dict:
+    """OpenAI usage plus `prompt_tokens_details.cached_tokens`, the standard
+    field for KV reuse, so a client can measure how much of the prompt was
+    served from the prefix cache instead of re-prefilled."""
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "prompt_tokens_details": {
+            "cached_tokens": int(stats.get("prefix_cached_tokens", 0)),
+        },
+        # Same number where `mlxs chat` already looks for it (cache: X/Y hit).
+        "prompt_tokens_cached": int(stats.get("prefix_cached_tokens", 0)),
+    }
+
+
+def mtp_block(draft_tokens: int, tokens: list, stats: dict, acceptance: float, elapsed: float, ttft=None) -> dict:
+    block = {
+        "draft_tokens": draft_tokens,
+        "acceptance": acceptance,
+        "decode_tokens_per_second": (
+            len(tokens) / stats["decode_seconds"] if stats.get("decode_seconds") else 0.0
+        ),
+        "request_seconds": elapsed,
+        "target_calls": stats.get("target_calls", 0),
+        "prefix_cached_tokens": int(stats.get("prefix_cached_tokens", 0)),
+        "prefix_reuse": stats.get("prefix_reuse", "fresh"),
+        "prefill_tokens": int(stats.get("prefill_tokens", 0)),
+        "prefill_seconds": stats.get("prefill_seconds", 0.0),
+        "snapshot_tokens": int(stats.get("snapshot_tokens", 0)),
+    }
+    if stats.get("prefix_reuse_error"):
+        block["prefix_reuse_error"] = stats["prefix_reuse_error"]
+    if ttft is not None:
+        block["time_to_first_token_seconds"] = ttft
+    return block
 
 
 def make_handler(runtime: Runtime):
@@ -406,17 +599,26 @@ def make_handler(runtime: Runtime):
                 )
             if self.path == "/v1/cache/status":
                 cached_count = len(runtime.cached_tokens) if runtime.cached_tokens else 0
+                snapshot = runtime.prefix.snapshot
+                snapshot_tokens = snapshot.position if snapshot else 0
                 return self._json(
                     200,
                     {
-                        "entries": 1 if cached_count > 0 else 0,
-                        "max_entries": 1,
+                        "entries": (1 if cached_count > 0 else 0) + (1 if snapshot_tokens else 0),
+                        "max_entries": 2,
                         "total_cached_tokens": cached_count,
-                        "estimated_memory_bytes": int(mx.get_active_memory() * 0.15),
+                        "snapshot_tokens": snapshot_tokens,
+                        "estimated_memory_bytes": int(
+                            sum(c.nbytes for c in runtime.prefix.cache)
+                            + (sum(c.nbytes for c in snapshot.cache) if snapshot else 0)
+                        ),
                         "prompt_cache": True,
                         "model": runtime.model_name,
                         "active_memory_bytes": mx.get_active_memory(),
-                        "note": f"gemma4_mtp persistent KV prefix cache ({cached_count} tokens cached)",
+                        "note": (
+                            f"gemma4_mtp exact KV prefix reuse: live {cached_count} tokens, "
+                            f"divergence snapshot {snapshot_tokens} tokens"
+                        ),
                     },
                 )
             return self._json(404, {"error": {"message": "Not found"}})
@@ -427,42 +629,27 @@ def make_handler(runtime: Runtime):
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length))
-                messages = body["messages"]
-                max_tokens = int(
-                    body.get("max_completion_tokens", body.get("max_tokens", 512))
+                request = parse_chat_request(body, runtime.default_thinking)
+            except Exception as exc:
+                return self._json(
+                    400, {"error": {"message": f"{type(exc).__name__}: {exc}"}}
                 )
-                max_tokens = max(1, min(max_tokens, 4096))
-                template_kwargs = body.get("chat_template_kwargs") or {}
-                enable_thinking = bool(
-                    template_kwargs.get(
-                        "enable_thinking",
-                        body.get("enable_thinking", runtime.default_thinking),
-                    )
-                )
-                tools = body.get("tools") or None
-                if body.get("tool_choice") == "none":
-                    tools = None
-                response_format = body.get("response_format") or {}
-                json_mode = (
-                    isinstance(response_format, dict)
-                    and response_format.get("type") == "json_object"
-                )
-                if json_mode:
-                    # A thought channel in front of the object defeats the
-                    # prefill, and no JSON consumer wants the scratchpad.
-                    enable_thinking = False
+            if request["stream"]:
+                return self._stream(request)
+
+            try:
                 started = time.perf_counter()
                 text, tokens, prompt_tokens, stats, acceptance = runtime.generate(
-                    messages,
-                    max_tokens,
-                    enable_thinking=enable_thinking,
-                    tools=tools,
-                    json_mode=json_mode,
+                    request["messages"],
+                    request["max_tokens"],
+                    enable_thinking=request["enable_thinking"],
+                    tools=request["tools"],
+                    json_mode=request["json_mode"],
                 )
                 elapsed = time.perf_counter() - started
                 text, reasoning = split_thinking(text)
                 text, tool_calls = split_tool_calls(text)
-                if json_mode:
+                if request["json_mode"]:
                     extracted = extract_json_object(text)
                     if extracted is not None:
                         text = extracted
@@ -473,11 +660,7 @@ def make_handler(runtime: Runtime):
                 )
 
             completion_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
-            finish_reason = (
-                "stop"
-                if tokens and tokens[-1] in runtime.eos_token_ids
-                else "length"
-            )
+            finish_reason = finish_reason_for(tokens, runtime.eos_token_ids, tool_calls)
             message = {"role": "assistant", "content": text}
             if reasoning:
                 message["reasoning_content"] = reasoning
@@ -485,7 +668,6 @@ def make_handler(runtime: Runtime):
                 # A client dispatching tool_calls keys off finish_reason, not
                 # off the presence of the array, so the two must agree.
                 message["tool_calls"] = tool_calls
-                finish_reason = "tool_calls"
             response = {
                 "id": completion_id,
                 "object": "chat.completion",
@@ -498,51 +680,185 @@ def make_handler(runtime: Runtime):
                         "finish_reason": finish_reason,
                     }
                 ],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": len(tokens),
-                    "total_tokens": prompt_tokens + len(tokens),
-                },
-                "thinking": enable_thinking,
-                "mtp": {
-                    "draft_tokens": runtime.draft_tokens,
-                    "acceptance": acceptance,
-                    "decode_tokens_per_second": (
-                        len(tokens) / stats["decode_seconds"]
-                        if stats["decode_seconds"]
-                        else 0.0
-                    ),
-                    "request_seconds": elapsed,
-                    "target_calls": stats["target_calls"],
-                },
+                "usage": usage_block(prompt_tokens, len(tokens), stats),
+                "thinking": request["enable_thinking"],
+                "mtp": mtp_block(runtime.draft_tokens, tokens, stats, acceptance, elapsed),
             }
+            return self._json(200, response)
 
-            # Some clients require SSE when they send stream=true. Generation
-            # is complete before this response, but the wire format remains
-            # compatible and the resident model is unchanged.
-            if body.get("stream", False):
-                delta = {"role": "assistant", "content": text}
-                if tool_calls:
-                    delta["tool_calls"] = [
-                        {**call, "index": i} for i, call in enumerate(tool_calls)
-                    ]
-                chunk = {
+        def _stream(self, request: dict):
+            """Real SSE: one chunk per committed token batch, as it is produced.
+
+            Until 2026-08-19 `stream=true` generated the whole reply and then
+            sent it as one chunk, so a client saw nothing for the full prefill
+            plus decode (82.7 s measured for a 3-token answer behind a 7.4k
+            prompt). Now the headers go out before generation, a `: prefill
+            done/total` comment heartbeat follows every prefill chunk (SSE
+            comments are ignored by clients but keep the connection visibly
+            alive), and every accepted-draft batch from the MTP loop becomes a
+            content / reasoning_content / tool_calls delta. The final chunk
+            carries finish_reason and usage; `stream_options.include_usage`
+            also gets the OpenAI-shaped trailing usage-only chunk.
+            """
+            completion_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+            created = int(time.time())
+            started = time.perf_counter()
+            gone = False
+
+            def write(raw: bytes) -> None:
+                nonlocal gone
+                if gone:
+                    raise GenerationAborted()
+                try:
+                    self.wfile.write(raw)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    gone = True
+                    self.close_connection = True
+                    raise GenerationAborted()
+
+            def chunk(delta: dict, finish_reason=None, usage=None, extra=None) -> None:
+                payload = {
                     "id": completion_id,
                     "object": "chat.completion.chunk",
-                    "created": response["created"],
+                    "created": created,
                     "model": runtime.model_name,
                     "choices": [
-                        {
-                            "index": 0,
-                            "delta": delta,
-                            "finish_reason": finish_reason,
-                        }
+                        {"index": 0, "delta": delta, "finish_reason": finish_reason}
                     ],
                 }
-                payload = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
-                return self._write(200, "text/event-stream", payload)
+                if usage is not None:
+                    payload["usage"] = usage
+                if extra:
+                    payload.update(extra)
+                write(f"data: {json.dumps(payload)}\n\n".encode())
 
-            return self._json(200, response)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+                return
+
+            router = DeltaRouter()
+            detok = runtime.tokenizer.detokenizer
+            detok.reset()
+            eos = set(runtime.eos_token_ids)
+            json_mode = request["json_mode"]
+            json_parts: list[str] = []
+            tool_index = 0
+            first_token_at = None
+            role_sent = False
+
+            def emit_events(events) -> None:
+                nonlocal tool_index, role_sent
+                for kind, value in events:
+                    delta: dict = {}
+                    if not role_sent:
+                        delta["role"] = "assistant"
+                        role_sent = True
+                    if kind == "content":
+                        if json_mode:
+                            json_parts.append(value)
+                            continue
+                        delta["content"] = value
+                    elif kind == "reasoning":
+                        delta["reasoning_content"] = value
+                    else:
+                        delta["tool_calls"] = [{**value, "index": tool_index}]
+                        tool_index += 1
+                    chunk(delta)
+
+            def on_progress(done: int, total: int) -> None:
+                write(f": prefill {done}/{total}\n\n".encode())
+
+            def on_token(batch: list[int]) -> None:
+                nonlocal first_token_at
+                if first_token_at is None:
+                    first_token_at = time.perf_counter()
+                text = ""
+                for token in batch:
+                    if token in eos:
+                        continue
+                    detok.add_token(token)
+                    text += detok.last_segment
+                if text:
+                    emit_events(router.feed(text))
+
+            try:
+                if json_mode:
+                    # The "{" prefill is part of the answer; in stream mode it
+                    # is buffered with the rest until the object closes.
+                    json_parts.append("{")
+                text, tokens, prompt_tokens, stats, acceptance = runtime.generate(
+                    request["messages"],
+                    request["max_tokens"],
+                    enable_thinking=request["enable_thinking"],
+                    tools=request["tools"],
+                    json_mode=json_mode,
+                    on_token=on_token,
+                    on_progress=on_progress,
+                )
+                detok.finalize()
+                tail = detok.last_segment
+                events = (router.feed(tail) if tail else []) + router.finish()
+                emit_events(events)
+            except GenerationAborted:
+                self.log_message(
+                    '"%s" stream - client disconnected during generation', self.path
+                )
+                return
+            except Exception as exc:
+                try:
+                    write(
+                        f"data: {json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}'}})}\n\n".encode()
+                    )
+                    write(b"data: [DONE]\n\n")
+                except GenerationAborted:
+                    pass
+                return
+
+            elapsed = time.perf_counter() - started
+            try:
+                visible, tool_calls = split_tool_calls(split_thinking(text)[0])
+                finish_reason = finish_reason_for(tokens, runtime.eos_token_ids, tool_calls)
+                final_delta: dict = {}
+                if json_mode:
+                    joined = "".join(json_parts)
+                    extracted = extract_json_object(joined)
+                    final_delta["content"] = extracted if extracted is not None else joined
+                    if not role_sent:
+                        final_delta["role"] = "assistant"
+                usage = usage_block(prompt_tokens, len(tokens), stats)
+                extra = {
+                    "thinking": request["enable_thinking"],
+                    "mtp": mtp_block(
+                        runtime.draft_tokens,
+                        tokens,
+                        stats,
+                        acceptance,
+                        elapsed,
+                        ttft=(first_token_at - started) if first_token_at else None,
+                    ),
+                }
+                chunk(final_delta, finish_reason=finish_reason, usage=usage, extra=extra)
+                if request["include_usage"]:
+                    payload = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": runtime.model_name,
+                        "choices": [],
+                        "usage": usage,
+                    }
+                    write(f"data: {json.dumps(payload)}\n\n".encode())
+                write(b"data: [DONE]\n\n")
+            except GenerationAborted:
+                return
 
     return Handler
 

@@ -9,13 +9,24 @@ assistant wrapper and utilities for exposing the target states.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Callable, Dict, Iterable, Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models import gemma4_text
 from mlx_lm.models.base import BaseModelArgs
 from mlx_lm.utils import load_model
+
+from .prefix_cache import (
+    PrefixState,
+    can_rollback,
+    common_prefix,
+    eval_cache,
+    make_prefix_cache,
+    prefill,
+    snapshot_enabled,
+    trim_cache,
+)
 
 
 SharedKV = Dict[str, Tuple[mx.array, mx.array]]
@@ -189,12 +200,7 @@ def _target_forward(target, inputs: mx.array, cache):
 
 
 def _trim_cache(cache, count: int):
-    if count <= 0:
-        return
-    for layer_cache in cache:
-        trimmed = layer_cache.trim(count)
-        if trimmed != count:
-            raise RuntimeError("Unable to roll back the complete target KV cache")
+    trim_cache(cache, count)
 
 
 def greedy_generate(
@@ -206,7 +212,7 @@ def greedy_generate(
 ) -> list[int]:
     """Reference greedy decoder using the same pending-token cache layout."""
 
-    cache = target.make_cache()
+    cache = make_prefix_cache(target)
     if input_ids.shape[1] > 1:
         hidden, _ = _target_forward(target, input_ids[:, :-1], cache)
         mx.eval(hidden)
@@ -226,12 +232,12 @@ def greedy_generate(
 
 
 def find_common_prefix(a: list[int] | None, b: list[int] | None) -> int:
-    if not a or not b:
-        return 0
-    i = 0
-    while i < len(a) and i < len(b) and a[i] == b[i]:
-        i += 1
-    return i
+    return common_prefix(a, b)
+
+
+class GenerationAborted(Exception):
+    """Raised from ``on_token`` to stop decoding (client gone). The prefix
+    state is consistent at that point: tokens are recorded before the callback."""
 
 
 def speculative_generate_greedy(
@@ -244,13 +250,29 @@ def speculative_generate_greedy(
     eos_token_ids: Iterable[int] = (),
     cache: list | None = None,
     cached_prompt: list[int] | None = None,
+    prefix: PrefixState | None = None,
+    on_token: Callable[[list[int]], None] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+    prefill_chunk: int = 1024,
 ) -> Tuple[list[int], dict, list, list[int]]:
-    """Lossless greedy Gemma 4 decoding with fixed-width MTP drafts and persistent KV prefix cache.
+    """Lossless greedy Gemma 4 decoding with fixed-width MTP drafts and a
+    persistent, exactly-reused KV prefix.
 
     The target verifies all drafts in one block. On a mismatch its caches are
     rolled back to the accepted prefix and the target correction becomes the
-    next pending token. Speculation is conservatively disabled when a sliding
-    cache is too close to rotation for safe rollback.
+    next pending token. Rollback is exact at any context length because the
+    sliding rings are :class:`PrefixRotatingKVCache`; a stock ring still
+    disables speculation near its wrap point.
+
+    Prefix reuse goes through :class:`PrefixState` (see ``prefix_cache.py``):
+    extend / exact trim / divergence snapshot / rebuild — never an inexact
+    window. ``prefix`` is the persistent state; the older ``cache=`` /
+    ``cached_prompt=`` pair is still accepted and wrapped in a transient state.
+
+    ``on_token(tokens)`` fires with every committed token batch (accepted
+    drafts + correction/bonus), after the state has recorded them, so a server
+    can stream them; raising :class:`GenerationAborted` from it stops cleanly.
+    ``on_progress(done, total)`` fires after every prefill chunk.
     """
 
     if input_ids.ndim != 2 or input_ids.shape[0] != 1:
@@ -263,112 +285,148 @@ def speculative_generate_greedy(
     tokens_list = input_ids[0].tolist()
     prompt_len = len(tokens_list)
 
-    if cache is None:
-        cache = target.make_cache()
-        cached_prompt = []
+    if prefix is None:
+        prefix = PrefixState(
+            cache=cache if cache is not None else [],
+            tokens=list(cached_prompt or []),
+            make_cache=lambda: make_prefix_cache(target),
+            snapshots=snapshot_enabled(),
+        )
+    if prefix.make_cache is None:
+        prefix.make_cache = lambda: make_prefix_cache(target)
+    if not prefix.cache:
+        prefix.reset_live()
 
+    prefill_started = time.perf_counter()
+
+    def forward(block: mx.array) -> None:
+        hidden, _ = _target_forward(target, block, prefix.cache)
+        mx.eval(hidden)
+        eval_cache(prefix.cache)
+
+    reuse_error = None
     try:
-        common_prefix_len = find_common_prefix(cached_prompt, tokens_list)
-        target_prefill_len = prompt_len - 1
-
-        current_offset = cache[0].offset if len(cache) > 0 else 0
-        if current_offset > common_prefix_len:
-            _trim_cache(cache, current_offset - common_prefix_len)
-            current_offset = common_prefix_len
-
-        if target_prefill_len > current_offset:
-            tokens_to_forward = input_ids[:, current_offset:target_prefill_len]
-            hidden, _ = _target_forward(target, tokens_to_forward, cache)
-            mx.eval(hidden)
-    except Exception:
-        cache = target.make_cache()
-        current_offset = 0
-        target_prefill_len = prompt_len - 1
-        if target_prefill_len > 0:
-            hidden, _ = _target_forward(target, input_ids[:, :target_prefill_len], cache)
-            mx.eval(hidden)
+        stats = prefill(
+            prefix,
+            tokens_list,
+            prompt_len - 1,
+            forward,
+            chunk=prefill_chunk,
+            on_progress=on_progress,
+        )
+    except GenerationAborted:
+        # on_progress fires after a chunk is in the cache and recorded, so the
+        # state is consistent: keep it — a client that timed out mid-prefill
+        # usually retries the same prompt.
+        raise
+    except Exception as exc:
+        # A reused cache that the model rejects (shape/mask disagreement) is a
+        # defect to report, not to hide: log it into stats and rebuild from
+        # scratch so the answer is still right. A fresh prefill that fails
+        # is a real error and propagates.
+        if prefix.offset == 0 and not prefix.tokens:
+            raise
+        reuse_error = f"{type(exc).__name__}: {exc}"
+        prefix.invalidate()
+        prefix.snapshot = None
+        stats = prefill(
+            prefix,
+            tokens_list,
+            prompt_len - 1,
+            forward,
+            chunk=prefill_chunk,
+            on_progress=on_progress,
+        )
+    if reuse_error:
+        stats["prefix_reuse_error"] = reuse_error
+    stats["prefill_seconds"] = time.perf_counter() - prefill_started
+    cache = prefix.cache
 
     decode_started = time.perf_counter()
     current = input_ids[:, -1:]
     output = []
     stops = set(eos_token_ids)
-    stats = {
-        "drafted": 0,
-        "accepted": 0,
-        "target_calls": 0,
-        "prefix_cached_tokens": current_offset,
-    }
+    stats.update({"drafted": 0, "accepted": 0, "target_calls": 0})
 
-    while len(output) < max_tokens:
-        hidden, first_logits = _target_forward(target, current, cache)
-        mx.eval(hidden, first_logits)
-        stats["target_calls"] += 1
+    def commit(emitted: list[int]) -> bool:
+        """Record emitted tokens, notify the sink; True when a stop was hit."""
+        output.extend(emitted)
+        prefix.tokens = tokens_list + output
+        if on_token is not None:
+            on_token(list(emitted))
+        return any(token in stops for token in emitted)
 
-        remaining = max_tokens - len(output)
-        draft_count = min(num_draft_tokens, remaining - 1)
+    try:
+        while len(output) < max_tokens:
+            hidden, first_logits = _target_forward(target, current, cache)
+            mx.eval(hidden, first_logits)
+            stats["target_calls"] += 1
 
-        # RotatingKVCache cannot safely undo an overwrite after it has wrapped.
-        # Fall back to one ordinary target token near that boundary.
-        can_rollback = all(
-            not hasattr(c, "max_size") or c.offset + draft_count <= c.max_size
-            for c in cache
-        )
-        if draft_count <= 0 or not can_rollback:
-            current = mx.argmax(first_logits[:, -1:], axis=-1)
-            mx.eval(current)
-            token = current.item()
-            output.append(token)
-            if token in stops:
+            remaining = max_tokens - len(output)
+            draft_count = min(num_draft_tokens, remaining - 1)
+
+            if draft_count <= 0 or not can_rollback(cache, draft_count):
+                current = mx.argmax(first_logits[:, -1:], axis=-1)
+                mx.eval(current)
+                if commit([current.item()]):
+                    break
+                continue
+
+            shared = target_shared_kv(target, cache)
+            drafts, _ = draft_tokens(
+                assistant,
+                target,
+                current,
+                hidden[:, -1:],
+                shared,
+                position=cache[0].offset - 1,
+                num_tokens=draft_count,
+            )
+            _, verify_logits = _target_forward(target, drafts, cache)
+            mx.eval(drafts, verify_logits)
+            stats["target_calls"] += 1
+            stats["drafted"] += draft_count
+
+            draft_ids = drafts[0].tolist()
+            predictions = [mx.argmax(first_logits[0, -1]).item()]
+            predictions.extend(
+                mx.argmax(verify_logits[0, i]).item() for i in range(draft_count)
+            )
+
+            matches = 0
+            while matches < draft_count and draft_ids[matches] == predictions[matches]:
+                matches += 1
+            stats["accepted"] += matches
+
+            if matches < draft_count:
+                # Cache contains all draft_count tokens; keep only the matched prefix.
+                _trim_cache(cache, draft_count - matches)
+                emitted = draft_ids[:matches] + [predictions[matches]]
+            else:
+                # All drafts are cached and the final target prediction is the bonus.
+                emitted = draft_ids + [predictions[draft_count]]
+
+            # A stop inside the block ends the turn there; the tokens after it
+            # are in the cache, so they stay recorded (offset == len(tokens)-1
+            # must hold) but are not reported as output.
+            stop_at = next((i for i, t in enumerate(emitted) if t in stops), None)
+            if stop_at is not None:
+                visible = emitted[: stop_at + 1]
+                output.extend(visible)
+                prefix.tokens = tokens_list + output + emitted[stop_at + 1 :]
+                if on_token is not None:
+                    on_token(list(visible))
                 break
-            continue
-
-        shared = target_shared_kv(target, cache)
-        drafts, _ = draft_tokens(
-            assistant,
-            target,
-            current,
-            hidden[:, -1:],
-            shared,
-            position=cache[0].offset - 1,
-            num_tokens=draft_count,
-        )
-        _, verify_logits = _target_forward(target, drafts, cache)
-        mx.eval(drafts, verify_logits)
-        stats["target_calls"] += 1
-        stats["drafted"] += draft_count
-
-        draft_ids = drafts[0].tolist()
-        predictions = [mx.argmax(first_logits[0, -1]).item()]
-        predictions.extend(
-            mx.argmax(verify_logits[0, i]).item() for i in range(draft_count)
-        )
-
-        matches = 0
-        while matches < draft_count and draft_ids[matches] == predictions[matches]:
-            matches += 1
-        stats["accepted"] += matches
-
-        if matches < draft_count:
-            # Cache contains all draft_count tokens; keep only the matched prefix.
-            _trim_cache(cache, draft_count - matches)
-            emitted = draft_ids[:matches] + [predictions[matches]]
-        else:
-            # All drafts are cached and the final target prediction is the bonus.
-            emitted = draft_ids + [predictions[draft_count]]
-
-        for token in emitted:
-            if len(output) >= max_tokens:
-                break
-            output.append(token)
-            if token in stops:
-                stats["decode_seconds"] = time.perf_counter() - decode_started
-                final_cached = tokens_list + output
-                return output, stats, cache, final_cached
-        current = mx.array([[output[-1]]])
+            commit(emitted)
+            current = mx.array([[output[-1]]])
+    except GenerationAborted:
+        pass
+    except BaseException:
+        prefix.invalidate()
+        raise
 
     stats["decode_seconds"] = time.perf_counter() - decode_started
-    final_cached = tokens_list + output
-    return output, stats, cache, final_cached
+    return output, stats, prefix.cache, prefix.tokens
 
 
 def main():
@@ -413,7 +471,7 @@ def main():
         eos = [eos]
 
     started = time.perf_counter()
-    tokens, stats = speculative_generate_greedy(
+    tokens, stats, _, _ = speculative_generate_greedy(
         target,
         assistant,
         input_ids,
