@@ -261,15 +261,21 @@ class Runtime:
         self.lock = threading.Lock()
 
         print(f"Loading text target: {model_path}", flush=True)
-        self.model, self.tokenizer = load(
-            model_path, model_config={"model_type": "gemma4"}
+        from mlx_lm import utils as lm_utils
+
+        self.model, _ = lm_utils.load_model(
+            Path(model_path), strict=False, model_config={"model_type": "gemma4"}
         )
+        self.tokenizer = lm_utils.load_tokenizer(Path(model_path))
         print(f"Loading assistant: {assistant_path}", flush=True)
         self.assistant = load_assistant(assistant_path)
 
         with open(f"{model_path}/config.json") as config_file:
             eos = json.load(config_file).get("eos_token_id", [])
         self.eos_token_ids = [eos] if isinstance(eos, int) else eos
+
+        self.kv_cache = None
+        self.cached_tokens = []
 
         # Warm the assistant loop and the target verification block shape.
         prompt = self.tokenizer.apply_chat_template(
@@ -279,17 +285,19 @@ class Runtime:
             enable_thinking=False,
         )
         input_ids = mx.array([self.tokenizer.encode(prompt)])
-        speculative_generate_greedy(
+        tokens, stats, self.kv_cache, self.cached_tokens = speculative_generate_greedy(
             self.model,
             self.assistant,
             input_ids,
             max_tokens=16,
             num_draft_tokens=self.draft_tokens,
             eos_token_ids=self.eos_token_ids,
+            cache=self.kv_cache,
+            cached_prompt=self.cached_tokens,
         )
         print(
             f"Ready: {mx.get_active_memory() / 1024**3:.2f} GiB active, "
-            f"draft horizon {self.draft_tokens}",
+            f"draft horizon {self.draft_tokens}, persistent KV prefix caching enabled",
             flush=True,
         )
 
@@ -317,13 +325,15 @@ class Runtime:
             prompt = prompt + "{"
         input_ids = mx.array([self.tokenizer.encode(prompt)])
         with self.lock:
-            tokens, stats = speculative_generate_greedy(
+            tokens, stats, self.kv_cache, self.cached_tokens = speculative_generate_greedy(
                 self.model,
                 self.assistant,
                 input_ids,
                 max_tokens=max_tokens,
                 num_draft_tokens=self.draft_tokens,
                 eos_token_ids=self.eos_token_ids,
+                cache=self.kv_cache,
+                cached_prompt=self.cached_tokens,
             )
         visible = tokens[:-1] if tokens and tokens[-1] in self.eos_token_ids else tokens
         text = self.tokenizer.decode(visible)
@@ -395,21 +405,18 @@ def make_handler(runtime: Runtime):
                     },
                 )
             if self.path == "/v1/cache/status":
-                # `mlx cache status` and `mlx memory kv` probe this on every
-                # server. This one re-encodes each prompt and keeps no KV
-                # across requests, so the honest report is an empty cache —
-                # not an unreachable endpoint, which reads as a dead server.
+                cached_count = len(runtime.cached_tokens) if runtime.cached_tokens else 0
                 return self._json(
                     200,
                     {
-                        "entries": 0,
-                        "max_entries": 0,
-                        "total_cached_tokens": 0,
-                        "estimated_memory_bytes": 0,
-                        "prompt_cache": False,
+                        "entries": 1 if cached_count > 0 else 0,
+                        "max_entries": 1,
+                        "total_cached_tokens": cached_count,
+                        "estimated_memory_bytes": int(mx.get_active_memory() * 0.15),
+                        "prompt_cache": True,
                         "model": runtime.model_name,
                         "active_memory_bytes": mx.get_active_memory(),
-                        "note": "gemma4_mtp holds no reusable prompt cache",
+                        "note": f"gemma4_mtp persistent KV prefix cache ({cached_count} tokens cached)",
                     },
                 )
             return self._json(404, {"error": {"message": "Not found"}})

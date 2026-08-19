@@ -23,6 +23,7 @@ mlx = "mlxs.cli:main"
 mlxs = "mlxs.cli:main"
 cpt = "mlxs.cli:main"
 hans = "mlxs.cli:hans_main"
+gemma = "mlxs.cli:gemma_main"
 
 [tool.setuptools.packages.find]
 where = ["."]

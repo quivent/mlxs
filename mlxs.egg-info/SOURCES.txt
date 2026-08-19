@@ -1,3 +1,4 @@
+README.md
 pyproject.toml
 mlxs/__init__.py
 mlxs/__main__.py
@@ -118,15 +119,6 @@ mlxs/speculative/adaptive.py
 mlxs/speculative/batch.py
 mlxs/speculative/generate.py
 mlxs/speculative/rollback.py
-mlxs/stale/backends/__init__.py
-mlxs/stale/backends/lithos.py
-mlxs/stale/cooperate/__init__.py
-mlxs/stale/cooperate/dispatcher.py
-mlxs/stale/cooperate/interpreter.py
-mlxs/stale/cooperate/params.py
-mlxs/stale/hans/__init__.py
-mlxs/stale/hans/__main__.py
-mlxs/stale/hans/tui.py
 mlxs/tools/__init__.py
 mlxs/tools/extract.py
 mlxs/tools/internals.py

@@ -19,8 +19,9 @@ class ModelPreset:
     description: str          # one-liner
     good_as_draft: bool = False  # small enough to use with --draft-model
     tags: tuple[str, ...] = field(default_factory=tuple)
-    backend: str = "mlx"           # "mlx" | "llamacpp" | "lithos"
+    backend: str = "mlx"           # "mlx" | "llamacpp" | "lithos" | "gemma4"
     path: str | None = None        # local path for llamacpp (.gguf file or dir) or lithos (.lion file)
+    assistant: str | None = None   # gemma4: HF repo/path of the MTP assistant (draft) checkpoint
 
 
 _PRESETS: list[ModelPreset] = [
@@ -57,6 +58,25 @@ _PRESETS: list[ModelPreset] = [
         description="Qwen3.5-0.8B 4-bit — ideal --draft-model for qwen/huihui",
         good_as_draft=True,
         tags=("qwen", "0.8b", "draft"),
+    ),
+    # Gemma 4 family — served by mlxs.server.gemma4_mtp (target + MTP assistant,
+    # single-position speculative decoding). `assistant` is the paired draft
+    # checkpoint; the server refuses to start without one.
+    ModelPreset(
+        alias="gemma",
+        repo="~/models/gemma-4-12B-visionary-32k-mlx",
+        description="Gemma-4-12B Visionary (32k MLX) + 31B MTP assistant (gemma4 backend, always-on spec decode)",
+        backend="gemma4",
+        assistant="~/models/gemma-4-31B-assistant-32k-mlx",
+        tags=("gemma", "12b", "visionary", "mtp", "gemma4", "local"),
+    ),
+    ModelPreset(
+        alias="gemma-optiq",
+        repo="mlx-community/gemma-4-12B-it-qat-OptiQ-4bit",
+        description="Gemma-4-12B-it QAT OptiQ 4-bit + MTP assistant (gemma4 backend, always-on spec decode)",
+        backend="gemma4",
+        assistant="mlx-community/gemma-4-12B-it-qat-assistant-4bit",
+        tags=("gemma", "12b", "optiq", "mtp", "gemma4"),
     ),
     # Llama family
     ModelPreset(
@@ -120,8 +140,9 @@ def by_alias(alias: str) -> ModelPreset | None:
 
 
 def by_repo(repo: str) -> ModelPreset | None:
+    repo_exp = os.path.expanduser(repo)
     for p in _PRESETS:
-        if p.repo == repo:
+        if p.repo == repo or os.path.expanduser(p.repo) == repo_exp:
             return p
     return None
 

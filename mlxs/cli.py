@@ -123,6 +123,14 @@ def _print_serve_help() -> None:
     print(f"  {_green('--backend mlx')}       MLX inference (default)")
     print(f"  {_green('--backend llamacpp')}  llama-server inference (requires llama-server in PATH)")
     print(f"  {_green('--backend lithos')}    lithos inference (.lion artifacts)")
+    print(f"  {_green('--backend gemma4')}    Gemma 4 target + MTP assistant (mlxs.server.gemma4_mtp; needs --assistant or a preset with one)")
+
+
+# Flags mlxs.server.gemma4_mtp's argparse understands beyond --model/--assistant/
+# --host/--port. Anything else from the CLI is dropped before launch — its
+# parser is strict and would otherwise die on an mlx-lm-only flag.
+_GEMMA4_VALUE_FLAGS = {"--draft-tokens", "--cache-mib"}
+_GEMMA4_BOOL_FLAGS = {"--thinking"}
 
 
 def _build_serve_cmd(
@@ -133,8 +141,34 @@ def _build_serve_cmd(
     fg: bool,
     log_level: str,
     extra_argv: list[str],
+    assistant: str | None = None,
 ) -> list[str]:
     """Build the subprocess argv for launching a serve backend."""
+    if backend == "gemma4":
+        # Gemma 4 MTP server: target + assistant (draft) checkpoint. Both may
+        # be HF repo ids or local dirs — the server resolves repo ids to their
+        # cached snapshot (downloading on first use).
+        if not assistant:
+            raise ValueError("gemma4 backend needs an assistant checkpoint "
+                             "(preset `assistant=` or --assistant <repo|path>)")
+        cmd = [
+            sys.executable, "-m", "mlxs.server.gemma4_mtp",
+            "--model", model,
+            "--assistant", assistant,
+            "--host", host,
+            "--port", str(port),
+        ]
+        _i = 0
+        while _i < len(extra_argv):
+            tok = extra_argv[_i]
+            if tok in _GEMMA4_VALUE_FLAGS and _i + 1 < len(extra_argv):
+                cmd += [tok, extra_argv[_i + 1]]
+                _i += 2
+                continue
+            if tok in _GEMMA4_BOOL_FLAGS:
+                cmd.append(tok)
+            _i += 1
+        return cmd
     if backend == "llamacpp":
         # Binary resolution order:
         #   1. $MLXS_LLAMA_SERVER_BIN (explicit override)
@@ -175,6 +209,47 @@ def _build_serve_cmd(
     ]
     cmd += extra_argv
     return cmd
+
+
+def _gemma4_translate_argv(argv: list[str]) -> tuple[list[str], str]:
+    """Map `mlx serve` flags onto what mlxs.server.gemma4_mtp accepts.
+
+    Returns (extra_argv, note). `--mtp-chain N` (max tokens drafted per step)
+    is the same knob as gemma4's `--draft-tokens N`, so it's translated;
+    the remaining MTP flags describe the Qwen sibling-head bank and have no
+    gemma4 equivalent — they're dropped and named in `note`. Native gemma4
+    flags (--draft-tokens, --cache-mib, --thinking) pass straight through;
+    everything else (mlx-lm-only flags) is dropped silently — the gemma4
+    parser is strict.
+    """
+    out: list[str] = []
+    ignored: list[str] = []
+    _MTP_VALUE = {"--mtp-heads", "--mtp-conf-threshold", "--mtp-sigma-step"}
+    _MTP_BOOL = {"--mtp-per-pos-bank", "--no-mtp-per-pos-bank", "--no-mtp"}
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--mtp-chain" and i + 1 < len(argv):
+            out += ["--draft-tokens", argv[i + 1]]
+            i += 2
+            continue
+        if tok in _MTP_VALUE:
+            ignored.append(tok)
+            i += 2
+            continue
+        if tok in _MTP_BOOL:
+            ignored.append(tok)
+            i += 1
+            continue
+        if tok in _GEMMA4_VALUE_FLAGS and i + 1 < len(argv):
+            out += [tok, argv[i + 1]]
+            i += 2
+            continue
+        if tok in _GEMMA4_BOOL_FLAGS:
+            out.append(tok)
+        i += 1
+    note = f"[mtp flags ignored for gemma4 backend: {' '.join(ignored)}]" if ignored else ""
+    return out, note
 
 
 def _rotate_serve_log(log_path: Path, keep: int = 5) -> None:
@@ -250,11 +325,23 @@ def _cmd_serve(argv: list[str]) -> int:
             explicit_backend = argv[i + 1]
             argv = argv[:i] + argv[i + 2:]
         else:
-            print(_red("--backend requires a value (mlx, llamacpp, or lithos)"), file=sys.stderr)
+            print(_red("--backend requires a value (mlx, llamacpp, lithos, or gemma4)"), file=sys.stderr)
             return 1
-        if explicit_backend not in ("mlx", "llamacpp", "lithos"):
-            print(_red(f"--backend must be 'mlx', 'llamacpp', or 'lithos', got {explicit_backend!r}"),
+        if explicit_backend not in ("mlx", "llamacpp", "lithos", "gemma4"):
+            print(_red(f"--backend must be 'mlx', 'llamacpp', 'lithos', or 'gemma4', got {explicit_backend!r}"),
                   file=sys.stderr)
+            return 1
+
+    # Extract --assistant <repo|path> (gemma4 backend: the MTP draft checkpoint).
+    # Overrides the preset's `assistant=`; meaningless for other backends.
+    explicit_assistant: str | None = None
+    if "--assistant" in argv:
+        i = argv.index("--assistant")
+        if i + 1 < len(argv):
+            explicit_assistant = argv[i + 1]
+            argv = argv[:i] + argv[i + 2:]
+        else:
+            print(_red("--assistant requires a value (HF repo id or local path)"), file=sys.stderr)
             return 1
 
     # `--mode` used to tag a server as training/oracle via a PID sidecar.
@@ -516,6 +603,24 @@ def _cmd_serve(argv: list[str]) -> int:
             _preset_backend = "lithos"
     effective_backend: str = explicit_backend or _preset_backend or "mlx"
 
+    # gemma4: resolve the assistant (draft) checkpoint — explicit flag wins,
+    # then the preset's `assistant=`. Refuse early with a usable hint rather
+    # than letting the server subprocess die on argparse.
+    _assistant: str | None = None
+    if effective_backend == "gemma4":
+        _assistant = explicit_assistant
+        if _assistant is None and model_repo:
+            _pa = by_repo(model_repo)
+            if _pa is not None:
+                _assistant = getattr(_pa, "assistant", None)
+        if not _assistant:
+            print(_red(f"[mlx] gemma4 backend needs an MTP assistant checkpoint for {alias}"),
+                  file=sys.stderr)
+            print(_dim("       pass --assistant <repo|path>, e.g. "
+                       "--assistant mlx-community/gemma-4-12B-it-qat-assistant-4bit"),
+                  file=sys.stderr)
+            return 1
+
     # Duplicate-model guard: refuse if a live server is already on the same
     # model, regardless of port/backend. Compares canonical keys so aliased
     # and path variants are treated as equal. Bypass: --force / MLX_FORCE=1.
@@ -550,6 +655,16 @@ def _cmd_serve(argv: list[str]) -> int:
                 backend="llamacpp", model=model_repo or "",
                 port=chosen_port, host="127.0.0.1", fg=True,
                 log_level="WARNING", extra_argv=[],
+            )
+        elif effective_backend == "gemma4":
+            _dry_extra, _dry_note = _gemma4_translate_argv(argv)
+            if _dry_note:
+                print(_dim(_dry_note))
+            child_cmd = _build_serve_cmd(
+                backend="gemma4", model=model_repo or "",
+                port=chosen_port, host="127.0.0.1", fg=True,
+                log_level="WARNING", extra_argv=_dry_extra,
+                assistant=_assistant,
             )
         elif effective_backend == "lithos":
             _MTP_FLAGS_DRY = {"--mtp-heads", "--mtp-chain", "--mtp-conf-threshold",
@@ -683,6 +798,20 @@ def _cmd_serve(argv: list[str]) -> int:
             log_level=_log_level,
             extra_argv=_llama_extra,
         )
+    elif effective_backend == "gemma4":
+        _g_extra, _g_note = _gemma4_translate_argv(argv)
+        if _g_note:
+            print(_dim(_g_note))
+        _serve_cmd = _build_serve_cmd(
+            backend="gemma4",
+            model=model_repo or "",
+            port=chosen_port,
+            host=_host,
+            fg=True,
+            log_level=_log_level,
+            extra_argv=_g_extra,
+            assistant=_assistant,
+        )
     elif effective_backend == "lithos":
         if _mtp_extra:
             print(_dim(f"[mtp flags ignored for lithos backend: {' '.join(_mtp_extra)}]"))
@@ -735,8 +864,8 @@ def _cmd_serve(argv: list[str]) -> int:
             _banner_fh.flush()
         banner_offset = log_path.stat().st_size
 
-        if effective_backend == "llamacpp":
-            # llamacpp: launch llama-server directly, writing output to same log_path.
+        if effective_backend in ("llamacpp", "gemma4"):
+            # llamacpp / gemma4: launch the backend directly, writing output to same log_path.
             with open(log_path, "a") as log:
                 proc = subprocess.Popen(
                     _serve_cmd,
@@ -779,6 +908,13 @@ def _cmd_serve(argv: list[str]) -> int:
                 ("llm_load_tensors",    "loading weights"),
                 ("llama_kv_cache",      "KV cache allocated"),
                 ("HTTP server listening", "HTTP server ready"),
+            ]
+        elif effective_backend == "gemma4":
+            _PHASES = [  # mlxs.server.gemma4_mtp phase markers
+                ("Loading text target", "loading target weights"),
+                ("Loading assistant",   "loading MTP assistant"),
+                ("Ready:",              "warmup done — starting HTTP server"),
+                ("Listening on",        "HTTP server ready"),
             ]
         elif effective_backend == "lithos":
             from mlxs.backends.lithos import get_phase_markers
@@ -897,6 +1033,10 @@ def _cmd_serve(argv: list[str]) -> int:
             print(_red("llama-server not found — install llama.cpp and ensure llama-server is in PATH"),
                   file=sys.stderr)
             return 1
+
+    if effective_backend == "gemma4":
+        # Foreground gemma4: exec the MTP server directly (replaces this process).
+        os.execvp(_serve_cmd[0], _serve_cmd)
 
     if effective_backend == "lithos":
         # Foreground lithos: exec the lithos subprocess directly (replaces this process).
@@ -3022,6 +3162,8 @@ def _find_servers(verify_listening: bool = True) -> list[dict]:
         # Detect backend from process args
         if re.search(r"\bllama-server\b|\bllama\.cpp\b", args):
             backend = "llamacpp"
+        elif "mlxs.server.gemma4_mtp" in args:
+            backend = "gemma4"
         else:
             backend = "mlx"
         servers.append({
@@ -3302,6 +3444,27 @@ def _cmd_servers(argv: list[str]) -> int:
     return 0
 
 
+_HF_CACHE_SNAPSHOT_RE = re.compile(r"models--([^/]+?)--([^/]+?)/snapshots/[0-9a-f]+/?$")
+
+
+def _hf_cache_repo_id(path: str) -> str | None:
+    """Decode an HF hub cache snapshot path back to its `org/name` repo id.
+
+    `~/.cache/huggingface/hub/models--mlx-community--gemma-4-12B-it-qat-OptiQ-4bit/snapshots/63912b8…`
+    → `mlx-community/gemma-4-12B-it-qat-OptiQ-4bit`. Servers launched with a
+    resolved snapshot dir as --model (e.g. mlxs.server.gemma4_mtp) otherwise
+    show up as a bare commit hash in `mlx status` / `mlx chat`.
+    Returns None when `path` isn't a snapshot path.
+    """
+    if not path:
+        return None
+    m = _HF_CACHE_SNAPSHOT_RE.search(path.rstrip("/") + "/")
+    if not m:
+        return None
+    org, name = m.group(1), m.group(2)
+    return f"{org}/{name}"
+
+
 def _shortname_for(model: str) -> str:
     from mlxs.models_registry import all_presets, by_repo
     if not model or model == "?":
@@ -3309,6 +3472,13 @@ def _shortname_for(model: str) -> str:
     p = by_repo(model)
     if p:
         return p.alias
+    # HF cache snapshot dir → repo id → preset alias, or the repo's name segment.
+    _repo_id = _hf_cache_repo_id(model)
+    if _repo_id:
+        p = by_repo(_repo_id)
+        if p:
+            return p.alias
+        model = _repo_id
     # Local path — walk up: ".../current" → parent dir
     import os as _os
     m = model.rstrip("/")
@@ -3984,6 +4154,13 @@ def _canonical_model_key(model: str | None) -> str:
     p = _by_repo(model) or _by_alias(model)
     if p:
         return f"preset:{p.alias}"
+    # HF cache snapshot dir (how gemma4_mtp gets launched) → repo id → preset.
+    _repo_id = _hf_cache_repo_id(model)
+    if _repo_id:
+        p = _by_repo(_repo_id)
+        if p:
+            return f"preset:{p.alias}"
+        model = _repo_id
     m = model.rstrip("/")
     base = os.path.basename(m)
     if base == "current":
@@ -7369,12 +7546,13 @@ def _autostart_server(alias: str, timeout_s: int | None = None) -> bool:
     # Each step has a label and the log marker that proves it's started.
     _STEPS = [
         ("disk",     "disk read",          ("downloading", "Downloading", "Fetching")),
-        ("mem",      "memory load",        ("loading ", "Loading model")),
+        ("mem",      "memory load",        ("loading ", "Loading model",
+                                             "Loading text target", "Loading assistant")),
         ("dequant",  "4-bit dequant",      ("dequant", "quantize", "Quantized")),
         ("graph",    "MLX graph compile",  ("patch_model applied", "mx.compile",
                                              "compiled (V5", "fused kernels")),
         ("warmup",   "warmup forward",     ("MTP warmup done", "warmup done",
-                                             "Starting httpd", "Listening on")),
+                                             "Starting httpd", "Listening on", "Ready:")),
     ]
 
     def _current_step_index() -> int:
@@ -8386,13 +8564,22 @@ def _cmd_chat(argv: list[str]) -> int:
     model_name = args.alias or "mlx"
     model_full = ""
     server_argv = ""
+    server_backend = "mlx"
     for s in servers:
         if str(s["port"]) == str(port):
             model_name = _shortname_for(s["model"])
             model_full = s["model"]
             server_argv = s.get("args", "") or ""
+            server_backend = s.get("backend", "mlx") or "mlx"
             break
     ctx_window = _model_context_length(model_full) if model_full else None
+
+    # gemma4 backend (mlxs.server.gemma4_mtp): the assistant drafts on every
+    # step, so MTP is always on and there is no separate /v1/mtp/ endpoint —
+    # route --mtp to the standard endpoint instead of 404ing on every turn.
+    if server_backend == "gemma4" and args.mtp:
+        print(_dim("[chat] gemma4 backend: MTP is always on — using /v1/chat/completions"))
+        args.mtp = False
 
     # Spec-decode indicator: if the running server's argv mentions a draft
     # model, display it as "model→draft" so the chat REPL surfaces that
@@ -8593,6 +8780,8 @@ def _cmd_chat(argv: list[str]) -> int:
             header += _dim(f"  [{', '.join(labels)}]")
     if args.mtp:
         header += _dim("  [mtp]")
+    elif server_backend == "gemma4":
+        header += _dim("  [mtp: gemma4 assistant]")
     if args.session:
         resumed = len([m for m in messages if m.get("role") == "user"]) > 0
         _sess_label = f"  [session: {args.session}"
@@ -9040,8 +9229,22 @@ def _cmd_chat(argv: list[str]) -> int:
             parts.append(_cyan(f"{prompt_tok or 0}→{completion_tok or 0} tok"))
         if cached is not None:
             parts.append(_magenta(f"cache: {cached}/{prompt_tok or 0} hit"))
-        elif prompt_tok is not None and len(messages) > 2:
+        elif prompt_tok is not None and len(messages) > 2 and server_backend != "gemma4":
+            # gemma4_mtp has no prompt cache — the heuristic would just be noise there.
             parts.append(_dim(f"cache: {max(0, prompt_tok - len(text.split())):d}+ reused"))
+        # gemma4_mtp reports its speculative-decode stats per response:
+        #   {"draft_tokens": N, "acceptance": 0..1, "decode_tokens_per_second": ...}
+        _mtp_stats = (resp or {}).get("mtp")
+        if isinstance(_mtp_stats, dict):
+            _acc = _mtp_stats.get("acceptance")
+            _dtps = _mtp_stats.get("decode_tokens_per_second")
+            _mtp_bits: list[str] = []
+            if isinstance(_acc, (int, float)):
+                _mtp_bits.append(f"{_acc * 100:.0f}% accepted")
+            if isinstance(_dtps, (int, float)) and _dtps:
+                _mtp_bits.append(f"{_dtps:.1f} tok/s decode")
+            if _mtp_bits:
+                parts.append(_magenta("mtp: " + ", ".join(_mtp_bits)))
         if parts:
             print(_dim("  ") + _dim(" · ").join(parts))
         if prompt_tok is not None:
@@ -11768,7 +11971,7 @@ def _context_list() -> int:
     total = 0
     for p in contexts:
         meta = _ctx.read_meta(p.stem)
-        tok = int(meta.get("tokens", max(1, p.stat().st_size // 4)))
+        tok = _tok_int(meta.get("tokens"), max(1, p.stat().st_size // 4))
         desc = str(meta.get("description") or _ctx.first_line_title(p) or "")
         if len(desc) > 90:
             desc = desc[:88].rstrip() + "…"
@@ -16642,8 +16845,14 @@ def _cmd_cells(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_gemma(argv: list[str]) -> int:
+    """`mlx gemma` — shortcut to serve the Gemma 4 Visionary model."""
+    return _cmd_serve(["gemma"] + argv)
+
+
 _COMMANDS = {
     "serve": _cmd_serve,
+    "gemma": _cmd_gemma,
     "profiles": _cmd_profiles,
     "proxy": _cmd_proxy,
     "develop": _cmd_develop,
@@ -16950,6 +17159,12 @@ def hans_main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "code":
         return main(["hans"] + argv[1:])
     return main(argv)
+
+
+def gemma_main(argv: list[str] | None = None) -> int:
+    """`gemma` console — shortcut to serve the Gemma 4 Visionary model."""
+    argv = sys.argv[1:] if argv is None else argv
+    return _cmd_serve(["gemma"] + argv)
 
 
 if __name__ == "__main__":

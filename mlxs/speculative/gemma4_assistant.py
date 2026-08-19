@@ -225,6 +225,15 @@ def greedy_generate(
     return output
 
 
+def find_common_prefix(a: list[int] | None, b: list[int] | None) -> int:
+    if not a or not b:
+        return 0
+    i = 0
+    while i < len(a) and i < len(b) and a[i] == b[i]:
+        i += 1
+    return i
+
+
 def speculative_generate_greedy(
     target,
     assistant: Model,
@@ -233,12 +242,14 @@ def speculative_generate_greedy(
     max_tokens: int,
     num_draft_tokens: int = 3,
     eos_token_ids: Iterable[int] = (),
-) -> Tuple[list[int], dict]:
-    """Lossless greedy Gemma 4 decoding with fixed-width MTP drafts.
+    cache: list | None = None,
+    cached_prompt: list[int] | None = None,
+) -> Tuple[list[int], dict, list, list[int]]:
+    """Lossless greedy Gemma 4 decoding with fixed-width MTP drafts and persistent KV prefix cache.
 
-    The target verifies all drafts in one block.  On a mismatch its caches are
+    The target verifies all drafts in one block. On a mismatch its caches are
     rolled back to the accepted prefix and the target correction becomes the
-    next pending token.  Speculation is conservatively disabled when a sliding
+    next pending token. Speculation is conservatively disabled when a sliding
     cache is too close to rotation for safe rollback.
     """
 
@@ -249,16 +260,37 @@ def speculative_generate_greedy(
 
     import time
 
-    cache = target.make_cache()
-    if input_ids.shape[1] > 1:
-        hidden, _ = _target_forward(target, input_ids[:, :-1], cache)
+    tokens_list = input_ids[0].tolist()
+    prompt_len = len(tokens_list)
+
+    if cache is None:
+        cache = target.make_cache()
+        cached_prompt = []
+
+    # Find longest common prefix between previously cached tokens and current prompt
+    common_prefix_len = find_common_prefix(cached_prompt, tokens_list)
+    target_prefill_len = prompt_len - 1
+
+    current_offset = cache[0].offset if len(cache) > 0 else 0
+    if current_offset > common_prefix_len:
+        _trim_cache(cache, current_offset - common_prefix_len)
+        current_offset = common_prefix_len
+
+    if target_prefill_len > current_offset:
+        tokens_to_forward = input_ids[:, current_offset:target_prefill_len]
+        hidden, _ = _target_forward(target, tokens_to_forward, cache)
         mx.eval(hidden)
 
     decode_started = time.perf_counter()
     current = input_ids[:, -1:]
     output = []
     stops = set(eos_token_ids)
-    stats = {"drafted": 0, "accepted": 0, "target_calls": 0}
+    stats = {
+        "drafted": 0,
+        "accepted": 0,
+        "target_calls": 0,
+        "prefix_cached_tokens": current_offset,
+    }
 
     while len(output) < max_tokens:
         hidden, first_logits = _target_forward(target, current, cache)
@@ -323,11 +355,13 @@ def speculative_generate_greedy(
             output.append(token)
             if token in stops:
                 stats["decode_seconds"] = time.perf_counter() - decode_started
-                return output, stats
+                final_cached = tokens_list + output
+                return output, stats, cache, final_cached
         current = mx.array([[output[-1]]])
 
     stats["decode_seconds"] = time.perf_counter() - decode_started
-    return output, stats
+    final_cached = tokens_list + output
+    return output, stats, cache, final_cached
 
 
 def main():
