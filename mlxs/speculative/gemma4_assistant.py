@@ -267,19 +267,26 @@ def speculative_generate_greedy(
         cache = target.make_cache()
         cached_prompt = []
 
-    # Find longest common prefix between previously cached tokens and current prompt
-    common_prefix_len = find_common_prefix(cached_prompt, tokens_list)
-    target_prefill_len = prompt_len - 1
+    try:
+        common_prefix_len = find_common_prefix(cached_prompt, tokens_list)
+        target_prefill_len = prompt_len - 1
 
-    current_offset = cache[0].offset if len(cache) > 0 else 0
-    if current_offset > common_prefix_len:
-        _trim_cache(cache, current_offset - common_prefix_len)
-        current_offset = common_prefix_len
+        current_offset = cache[0].offset if len(cache) > 0 else 0
+        if current_offset > common_prefix_len:
+            _trim_cache(cache, current_offset - common_prefix_len)
+            current_offset = common_prefix_len
 
-    if target_prefill_len > current_offset:
-        tokens_to_forward = input_ids[:, current_offset:target_prefill_len]
-        hidden, _ = _target_forward(target, tokens_to_forward, cache)
-        mx.eval(hidden)
+        if target_prefill_len > current_offset:
+            tokens_to_forward = input_ids[:, current_offset:target_prefill_len]
+            hidden, _ = _target_forward(target, tokens_to_forward, cache)
+            mx.eval(hidden)
+    except Exception:
+        cache = target.make_cache()
+        current_offset = 0
+        target_prefill_len = prompt_len - 1
+        if target_prefill_len > 0:
+            hidden, _ = _target_forward(target, input_ids[:, :target_prefill_len], cache)
+            mx.eval(hidden)
 
     decode_started = time.perf_counter()
     current = input_ids[:, -1:]
